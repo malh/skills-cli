@@ -34,6 +34,60 @@ pub(crate) fn sanitize_mode(mode: u32) -> u32 {
     mode & 0o777
 }
 
+/// Canonicalizes `root` once and verifies it is an existing directory.
+pub(crate) fn resolve_trusted_root(root: &Path) -> Result<PathBuf> {
+    let canonical = fs::canonicalize(root)
+        .map_err(|err| SkillsError::io(format!("canonicalizing {}", root.display()), err))?;
+    if !canonical.is_dir() {
+        return Err(SkillsError::NotADirectory { path: canonical });
+    }
+    Ok(canonical)
+}
+
+/// Walks every relative component of `rel` beneath an already-verified real
+/// directory `root`, rejecting symlinks, non-directories, and traversal
+/// components (`..`, root, or Windows prefixes).
+///
+/// Returns `Ok(None)` if any component does not exist yet, or `Ok(Some(path))`
+/// if the entire chain exists as real directories.
+pub(crate) fn verify_existing_real_dir_chain(root: &Path, rel: &Path) -> Result<Option<PathBuf>> {
+    verify_existing_real_dir(root)?;
+
+    let mut cur = root.to_path_buf();
+    for component in rel.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(SkillsError::UnsafeSymlink { path: cur });
+                        }
+                        if !meta.file_type().is_dir() {
+                            return Err(SkillsError::NotADirectory { path: cur });
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(err) => {
+                        return Err(SkillsError::io(
+                            format!("inspecting directory {}", cur.display()),
+                            err,
+                        ));
+                    }
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(SkillsError::PathOutsideRoot {
+                    path: rel.to_path_buf(),
+                    root: root.to_path_buf(),
+                });
+            }
+        }
+    }
+    Ok(Some(cur))
+}
+
 /// Ensures `root` is an existing real directory (not a symlink) and walks every
 /// relative component in `rel`, rejecting symlinks, non-directories, and traversal
 /// components (`..`, root, or Windows prefixes). Missing directories are created
@@ -60,7 +114,7 @@ pub(crate) fn ensure_real_dir_chain(root: &Path, rel: &Path) -> Result<PathBuf> 
     Ok(cur)
 }
 
-fn verify_existing_real_dir(dir: &Path) -> Result<()> {
+pub(crate) fn verify_existing_real_dir(dir: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(dir)
         .map_err(|err| SkillsError::io(format!("inspecting directory {}", dir.display()), err))?;
     if meta.file_type().is_symlink() {
@@ -138,6 +192,75 @@ pub(crate) fn private_tempdir_in(parent: &Path) -> Result<TempDir> {
             err,
         )
     })
+}
+
+/// Creates a private (`0o700` on Unix) temporary directory in the system temp dir.
+pub(crate) fn private_system_tempdir(prefix: &str) -> Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir()
+        .map_err(|err| SkillsError::io("creating private system temp directory", err))
+}
+
+/// Removes a directory tree without following symlinks.
+///
+/// Refuses if `dir` itself is a symlink (`UnsafeSymlink`) or not a directory
+/// (`NotADirectory`). Delegates recursive removal to `std::fs::remove_dir_all`,
+/// which uses descriptor-relative `O_NOFOLLOW` operations on Unix and
+/// reparse-point-safe handles on Windows to prevent TOCTOU symlink races.
+/// Missing `dir` is a no-op.
+pub(crate) fn remove_dir_tree_no_follow(dir: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(SkillsError::io(
+                format!("inspecting {}", dir.display()),
+                err,
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(SkillsError::UnsafeSymlink {
+            path: dir.to_path_buf(),
+        });
+    }
+    if !meta.file_type().is_dir() {
+        return Err(SkillsError::NotADirectory {
+            path: dir.to_path_buf(),
+        });
+    }
+
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(SkillsError::io(
+            format!("removing directory {}", dir.display()),
+            err,
+        )),
+    }
+}
+
+/// Removes a subdirectory at `<store_dir>/<rel_under_store>` beneath `cwd`,
+/// verifying every ancestor from `cwd` down is a real directory (no symlinks,
+/// no traversal) before deleting without following symlinks.
+pub(crate) fn remove_store_subdir_contained(
+    cwd: &Path,
+    store_dir: &str,
+    rel_under_store: &Path,
+) -> Result<()> {
+    let trusted_root = resolve_trusted_root(cwd)?;
+    let full_rel = Path::new(store_dir).join(rel_under_store);
+    let Some(verified_dir) = verify_existing_real_dir_chain(&trusted_root, &full_rel)? else {
+        return Ok(());
+    };
+    remove_dir_tree_no_follow(&verified_dir)
 }
 
 /// Atomically writes `bytes` to `dest` via an exclusively created temporary file

@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use strum::{AsRefStr, Display};
@@ -9,6 +8,7 @@ use crate::config::{
     derive_repo_name, get_manifest_path, read_lock, read_manifest, write_lock, write_manifest,
 };
 use crate::error::{Result, SkillsError};
+use crate::fsutil::remove_store_subdir_contained;
 use crate::git::{get_local_git_head, resolve_remote_commit};
 use crate::hash::compute_skill_hash;
 use crate::linker::{
@@ -326,8 +326,11 @@ pub fn add_repo(cwd: &Path, source: &str, options: AddRepoOptions<'_>) -> Result
             Ok(res) => Some(res),
             Err(err) => {
                 if existing.is_none() {
-                    let store_repo_dir = cwd.join(&manifest.store_dir).join(&repo_name);
-                    let _ = fs::remove_dir_all(store_repo_dir);
+                    let _ = remove_store_subdir_contained(
+                        cwd,
+                        &manifest.store_dir,
+                        Path::new(&repo_name),
+                    );
                 }
                 return Err(err);
             }
@@ -425,18 +428,15 @@ pub(crate) fn edit_repo(cwd: &Path, options: EditRepoOptions<'_>) -> Result<AddR
         Ok(res) => Some(res),
         Err(err) => {
             if repo_name != options.original_name {
-                let new_store_dir = cwd.join(&manifest.store_dir).join(&repo_name);
-                let _ = fs::remove_dir_all(new_store_dir);
+                let _ =
+                    remove_store_subdir_contained(cwd, &manifest.store_dir, Path::new(&repo_name));
             }
             return Err(err);
         }
     };
 
     if repo_name != options.original_name {
-        let old_store_dir = cwd.join(&manifest.store_dir).join(options.original_name);
-        if old_store_dir.exists() {
-            xx::file::remove_dir_all(&old_store_dir)?;
-        }
+        remove_store_subdir_contained(cwd, &manifest.store_dir, Path::new(options.original_name))?;
     }
 
     write_manifest(cwd, &next_manifest)?;
@@ -575,10 +575,7 @@ pub fn install_all(cwd: &Path, options: InstallAllOptions) -> Result<InstallAllR
                 });
             }
             lock.repos.remove(&locked_repo_name);
-            let store_repo_dir = cwd.join(&manifest.store_dir).join(&locked_repo_name);
-            if store_repo_dir.exists() {
-                xx::file::remove_dir_all(&store_repo_dir)?;
-            }
+            remove_store_subdir_contained(cwd, &manifest.store_dir, Path::new(&locked_repo_name))?;
             removed_repos.push(locked_repo_name);
         }
     }
@@ -1025,7 +1022,7 @@ pub fn remove_repo(
         });
     }
 
-    let store_repo_dir = cwd.join(&manifest.store_dir).join(repo_name);
+    assert_safe_name(repo_name, "repository name")?;
     let mut removed_skills = Vec::new();
     let mut removed_repo = false;
 
@@ -1129,19 +1126,16 @@ pub fn remove_repo(
         }
 
         for inst in &removed_installed {
-            let skill_dir = store_repo_dir.join(inst);
-            if skill_dir.exists() {
-                xx::file::remove_dir_all(&skill_dir)?;
-            }
+            assert_safe_name(inst, "skill name")?;
+            let skill_rel = Path::new(repo_name).join(inst);
+            remove_store_subdir_contained(cwd, &manifest.store_dir, &skill_rel)?;
             removed_skills.push(inst.clone());
         }
 
         if remove_entire_repo {
             manifest.repos.remove(repo_name);
             lock.repos.remove(repo_name);
-            if store_repo_dir.exists() {
-                xx::file::remove_dir_all(&store_repo_dir)?;
-            }
+            remove_store_subdir_contained(cwd, &manifest.store_dir, Path::new(repo_name))?;
             removed_repo = true;
         }
     } else {
@@ -1150,9 +1144,7 @@ pub fn remove_repo(
         }
         manifest.repos.remove(repo_name);
         lock.repos.remove(repo_name);
-        if store_repo_dir.exists() {
-            xx::file::remove_dir_all(&store_repo_dir)?;
-        }
+        remove_store_subdir_contained(cwd, &manifest.store_dir, Path::new(repo_name))?;
         removed_repo = true;
     }
 

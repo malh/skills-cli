@@ -823,3 +823,202 @@ fn exclude_glob_and_update_dry_run_and_cli_binary_flags() {
     assert_eq!(bad_cd.status.code(), Some(1));
     assert!(bad_cd.stderr_text().contains("--cd"));
 }
+
+#[cfg(unix)]
+#[test]
+fn store_and_link_operations_reject_symlink_redirection() {
+    use std::os::unix::fs::symlink;
+
+    let upstream = create_git_skill_repo(
+        "acme-skills",
+        &[
+            ("alpha", "Alpha instructions"),
+            ("beta", "Beta instructions"),
+        ],
+    );
+
+    // 1. Store dir itself is a symlink to outside tempdir -> add_repo refuses, outside untouched.
+    {
+        let project = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let sentinel = outside.path().join("keep.txt");
+        fs::write(&sentinel, "do-not-touch").unwrap();
+        symlink(outside.path(), project.path().join(".agent")).unwrap();
+
+        let err = add_repo(
+            project.path(),
+            &upstream.url,
+            AddRepoOptions {
+                git_ref: Some("main"),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, skills_cli::error::SkillsError::UnsafeSymlink { .. }),
+            "expected UnsafeSymlink, got {err:?}"
+        );
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "do-not-touch");
+        assert!(!outside.path().join("acme-skills").exists());
+    }
+
+    // 2. Repo dir inside store is a symlink to outside -> add_repo and remove_repo refuse, outside untouched.
+    {
+        let project = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let sentinel = outside.path().join("alpha");
+        fs::create_dir_all(&sentinel).unwrap();
+        fs::write(sentinel.join("secret.txt"), "precious").unwrap();
+        fs::create_dir_all(project.path().join(".agent")).unwrap();
+        symlink(outside.path(), project.path().join(".agent/acme-skills")).unwrap();
+
+        let err = add_repo(
+            project.path(),
+            &upstream.url,
+            AddRepoOptions {
+                git_ref: Some("main"),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, skills_cli::error::SkillsError::UnsafeSymlink { .. }),
+            "expected UnsafeSymlink, got {err:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(sentinel.join("secret.txt")).unwrap(),
+            "precious"
+        );
+    }
+
+    // 3. Remove repo / selected skill refuses when repo store dir was replaced by a symlink.
+    {
+        let project = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let victim_skill = outside.path().join("alpha");
+        fs::create_dir_all(&victim_skill).unwrap();
+        fs::write(victim_skill.join("keep.txt"), "victim").unwrap();
+
+        add_repo(
+            project.path(),
+            &upstream.url,
+            AddRepoOptions {
+                git_ref: Some("main"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let repo_store = project.path().join(".agent/acme-skills");
+        fs::remove_dir_all(&repo_store).unwrap();
+        symlink(outside.path(), &repo_store).unwrap();
+
+        let err_selected = remove_repo(
+            project.path(),
+            "acme-skills",
+            RemoveRepoOptions {
+                skills: vec!["alpha".to_string()],
+                no_link: true,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_selected,
+            skills_cli::error::SkillsError::UnsafeSymlink { .. }
+        ));
+        assert_eq!(
+            fs::read_to_string(victim_skill.join("keep.txt")).unwrap(),
+            "victim"
+        );
+
+        let err_full = remove_repo(
+            project.path(),
+            "acme-skills",
+            RemoveRepoOptions {
+                skills: Vec::new(),
+                no_link: true,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_full,
+            skills_cli::error::SkillsError::UnsafeSymlink { .. }
+        ));
+        assert_eq!(
+            fs::read_to_string(victim_skill.join("keep.txt")).unwrap(),
+            "victim"
+        );
+    }
+
+    // 4. `.agents` ancestor is a symlink -> link_project refuses, outside untouched.
+    {
+        let project = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        add_repo(
+            project.path(),
+            &upstream.url,
+            AddRepoOptions {
+                git_ref: Some("main"),
+                no_link: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        symlink(outside.path(), project.path().join(".agents")).unwrap();
+
+        let err = link_project(project.path(), LinkProjectOptions::default()).unwrap_err();
+        assert!(
+            matches!(err, skills_cli::error::SkillsError::UnsafeSymlink { .. }),
+            "expected UnsafeSymlink, got {err:?}"
+        );
+        assert!(!outside.path().join("skills").exists());
+    }
+
+    // 5. Indirect alias traversing a store symlink to outside is preserved (unmanaged) and
+    //    blocks replacement on collision; dangling external alias is untouched.
+    {
+        let project = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let outside_skill = outside.path().join("my-alpha");
+        fs::create_dir_all(&outside_skill).unwrap();
+
+        add_repo(
+            project.path(),
+            &upstream.url,
+            AddRepoOptions {
+                git_ref: Some("main"),
+                no_link: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Plant a symlink inside .agent pointing outside, and an alias in .agents/skills
+        // whose lexical path looks inside .agent but whose real destination is outside.
+        symlink(outside.path(), project.path().join(".agent/external-mount")).unwrap();
+        let link_dir = project.path().join(".agents/skills");
+        fs::create_dir_all(&link_dir).unwrap();
+        let colliding_alias = link_dir.join("alpha");
+        symlink("../../.agent/external-mount/my-alpha", &colliding_alias).unwrap();
+        let dangling_ext = link_dir.join("dangling-external");
+        symlink(outside.path().join("missing-ext"), &dangling_ext).unwrap();
+
+        let err = link_project(project.path(), LinkProjectOptions::default()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                skills_cli::error::SkillsError::UnmanagedSymlinkCollision { .. }
+            ),
+            "expected UnmanagedSymlinkCollision, got {err:?}"
+        );
+        // Both external symlinks must remain untouched.
+        assert_eq!(
+            fs::read_link(&colliding_alias).unwrap(),
+            Path::new("../../.agent/external-mount/my-alpha")
+        );
+        assert_eq!(
+            fs::read_link(&dangling_ext).unwrap(),
+            outside.path().join("missing-ext")
+        );
+    }
+}
