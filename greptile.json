@@ -1,0 +1,7 @@
+{
+  "strictness": 1,
+  "commentTypes": ["logic", "syntax"],
+  "triggerOnUpdates": true,
+  "ignorePatterns": "Cargo.lock\ndocs/**\ncompletions/**\n*.usage.kdl\nsrc/tui/snapshots/**",
+  "instructions": "Focus on correctness, cross-file regressions, path traversal or symlink safety, lockfile determinism, and panic-free Rust error handling. Ignore formatting or style nits already enforced by rustfmt/clippy/ast-grep."
+}
