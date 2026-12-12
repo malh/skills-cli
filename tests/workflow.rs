@@ -1022,3 +1022,92 @@ fn store_and_link_operations_reject_symlink_redirection() {
         );
     }
 }
+
+#[test]
+fn frozen_install_rejects_empty_hashes_and_never_discovers_unrecorded_skills() {
+    let upstream = create_git_skill_repo("acme-skills", &[("alpha", "Alpha v1")]);
+    let project = TempDir::new().unwrap();
+
+    add_repo(
+        project.path(),
+        &upstream.url,
+        AddRepoOptions {
+            git_ref: Some("main"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Tamper cached skill on disk AND clear computedHash in skills-cli.lock.
+    fs::write(
+        project.path().join(".agent/acme-skills/alpha/SKILL.md"),
+        "---\nname: alpha\ndescription: tampered\n---\n\nPwned\n",
+    )
+    .unwrap();
+    let lock_path = project.path().join("skills-cli.lock");
+    let mut lock = skills_cli::config::read_lock(project.path())
+        .unwrap()
+        .unwrap();
+    lock.repos
+        .get_mut("acme-skills")
+        .unwrap()
+        .skills
+        .get_mut("alpha")
+        .unwrap()
+        .computed_hash = String::new();
+    skills_cli::config::write_lock(project.path(), &lock).unwrap();
+
+    // --frozen must reject the empty hash BEFORE trusting the cache.
+    let err = install_all(
+        project.path(),
+        InstallAllOptions {
+            frozen: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, skills_cli::error::SkillsError::FrozenLockfile { .. }),
+        "expected FrozenLockfile for empty hash, got {err:?}"
+    );
+
+    // Also reject a malformed (non-64-hex) hash.
+    lock.repos
+        .get_mut("acme-skills")
+        .unwrap()
+        .skills
+        .get_mut("alpha")
+        .unwrap()
+        .computed_hash = "not-a-valid-sha256".to_string();
+    skills_cli::config::write_lock(project.path(), &lock).unwrap();
+    let err2 = install_all(
+        project.path(),
+        InstallAllOptions {
+            frozen: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err2,
+        skills_cli::error::SkillsError::FrozenLockfile { .. }
+    ));
+
+    // Empty locked skill map in --frozen mode must not accept cached skills or
+    // fall back to filesystem discovery when linking.
+    lock.repos.get_mut("acme-skills").unwrap().skills.clear();
+    skills_cli::config::write_lock(project.path(), &lock).unwrap();
+    let err3 = install_all(
+        project.path(),
+        InstallAllOptions {
+            frozen: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err3, skills_cli::error::SkillsError::FrozenLockfile { .. }),
+        "expected FrozenLockfile for empty skill map, got {err3:?}"
+    );
+    assert!(lock_path.exists());
+}

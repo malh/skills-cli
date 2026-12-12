@@ -23,6 +23,9 @@ pub(crate) struct DesiredLink {
 pub(crate) struct SyncLinksOptions {
     pub dry_run: bool,
     pub prune: bool,
+    /// In frozen mode, derive desired links strictly from the lockfile and
+    /// never fall back to filesystem discovery on an empty locked skill map.
+    pub frozen: bool,
 }
 
 impl Default for SyncLinksOptions {
@@ -30,6 +33,7 @@ impl Default for SyncLinksOptions {
         Self {
             dry_run: false,
             prune: true,
+            frozen: false,
         }
     }
 }
@@ -119,6 +123,15 @@ pub(crate) fn collect_desired_links(
     manifest: &SkillsManifest,
     lock: Option<&SkillsLock>,
 ) -> Result<BTreeMap<String, DesiredLink>> {
+    collect_desired_links_with_mode(cwd, manifest, lock, false)
+}
+
+pub(crate) fn collect_desired_links_with_mode(
+    cwd: &Path,
+    manifest: &SkillsManifest,
+    lock: Option<&SkillsLock>,
+    frozen: bool,
+) -> Result<BTreeMap<String, DesiredLink>> {
     let store_root = resolve_lexical(cwd, Path::new(&manifest.store_dir));
     let mut desired: BTreeMap<String, DesiredLink> = BTreeMap::new();
 
@@ -128,7 +141,7 @@ pub(crate) fn collect_desired_links(
 
         let mut entries: Vec<(String, String)> = Vec::new();
         if let Some(lr) = locked_repo
-            && !lr.skills.is_empty()
+            && (frozen || !lr.skills.is_empty())
         {
             for (skill, info) in &lr.skills {
                 let link_name = if info.link_name.is_empty() {
@@ -138,7 +151,7 @@ pub(crate) fn collect_desired_links(
                 };
                 entries.push((skill.clone(), link_name));
             }
-        } else if repo_store_dir.is_dir() {
+        } else if !frozen && repo_store_dir.is_dir() {
             let mut dir_names = Vec::new();
             for entry in fs::read_dir(&repo_store_dir)
                 .map_err(|e| SkillsError::io(format!("reading {}", repo_store_dir.display()), e))?
@@ -443,7 +456,7 @@ pub(crate) fn sync_links(
     let trusted_cwd = resolve_trusted_root(cwd)?;
     let store_root = validated_store_root(&trusted_cwd, &manifest.store_dir)?;
 
-    let desired = collect_desired_links(&trusted_cwd, manifest, lock)?;
+    let desired = collect_desired_links_with_mode(&trusted_cwd, manifest, lock, options.frozen)?;
 
     for entry in desired.values() {
         let skill_rel = Path::new(&manifest.store_dir)
@@ -702,5 +715,61 @@ mod tests {
             &managed,
             raw_managed
         ));
+    }
+
+    #[test]
+    fn collect_desired_links_frozen_does_not_fall_back_to_disk_on_empty_locked_skills() {
+        use crate::types::{LockedRepo, RepoConfig, SourceType};
+
+        let project = TempDir::new().unwrap();
+        let root = fs::canonicalize(project.path()).unwrap();
+        let unrecorded_skill = root.join(".agent/acme/unrecorded");
+        fs::create_dir_all(&unrecorded_skill).unwrap();
+        fs::write(
+            unrecorded_skill.join("SKILL.md"),
+            "---\nname: unrecorded\ndescription: x\n---\n",
+        )
+        .unwrap();
+
+        let mut repos = BTreeMap::new();
+        repos.insert(
+            "acme".to_string(),
+            RepoConfig {
+                source: "owner/acme".to_string(),
+                git_ref: None,
+                skills: None,
+                exclude: None,
+                rename: None,
+            },
+        );
+        let manifest = SkillsManifest {
+            store_dir: ".agent".to_string(),
+            link_dir: ".agents/skills".to_string(),
+            repos,
+        };
+        let mut locked_repos = BTreeMap::new();
+        locked_repos.insert(
+            "acme".to_string(),
+            LockedRepo {
+                source: "owner/acme".to_string(),
+                source_type: SourceType::Github,
+                url: "https://github.com/owner/acme.git".to_string(),
+                git_ref: None,
+                commit: None,
+                skills: BTreeMap::new(),
+            },
+        );
+        let lock = SkillsLock {
+            version: 2,
+            repos: locked_repos,
+        };
+
+        let frozen_desired =
+            collect_desired_links_with_mode(&root, &manifest, Some(&lock), true).unwrap();
+        assert!(frozen_desired.is_empty());
+
+        let non_frozen_desired =
+            collect_desired_links_with_mode(&root, &manifest, Some(&lock), false).unwrap();
+        assert!(non_frozen_desired.contains_key("unrecorded"));
     }
 }
