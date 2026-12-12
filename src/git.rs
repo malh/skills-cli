@@ -192,6 +192,9 @@ fn recv_stream_bounded(
             let _ = handle.join();
             let (buf, truncated) = res
                 .map_err(|e| SkillsError::io(format!("reading {stream_name} for {context}"), e))?;
+            if truncated {
+                kill_child(child, pid);
+            }
             Ok((buf, truncated, false))
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
