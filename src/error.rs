@@ -349,6 +349,23 @@ pub enum SkillsError {
     #[diagnostic(code(skills::security::symlink_rejected))]
     SymlinkRejected { path: PathBuf },
 
+    #[error("Refusing to traverse or write through symlink at \"{}\"", path.display())]
+    #[diagnostic(
+        code(skills::security::unsafe_symlink),
+        help("Replace the symlink with a regular file or directory")
+    )]
+    UnsafeSymlink { path: PathBuf },
+
+    #[error(
+        "Expected a real directory at \"{}\", but found a non-directory entry",
+        path.display()
+    )]
+    #[diagnostic(
+        code(skills::security::not_a_directory),
+        help("Remove or rename the non-directory entry before retrying")
+    )]
+    NotADirectory { path: PathBuf },
+
     #[error("Non-UTF-8 path encountered in {}", path.display())]
     #[diagnostic(
         code(skills::hash::non_utf8_path),

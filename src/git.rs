@@ -1,12 +1,189 @@
 use std::ffi::{OsStr, OsString};
+use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use log::{debug, trace};
 
 use crate::config::assert_safe_git_ref;
 use crate::error::{Result, SkillsError};
 use crate::source::ParsedSource;
+
+const STREAM_CHUNK_SIZE: usize = 8192;
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct BoundedOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) stdout_truncated: bool,
+    pub(crate) stderr_truncated: bool,
+    pub(crate) timed_out: bool,
+}
+
+/// Spawns `cmd` with piped stdout/stderr and null stdin, capturing at most
+/// `stdout_cap` / `stderr_cap` bytes per stream and enforcing `timeout`.
+/// If either stream exceeds its cap or `timeout` elapses, kills the child
+/// (and its process group on Unix) and reaps it before returning.
+#[allow(dead_code)]
+pub(crate) fn run_bounded(
+    cmd: &mut Command,
+    stdout_cap: usize,
+    stderr_cap: usize,
+    timeout: Duration,
+    context: &str,
+) -> Result<BoundedOutput> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| SkillsError::io(format!("spawning {context}"), e))?;
+    let pid = child.id();
+
+    let limit_hit = Arc::new(AtomicBool::new(false));
+    let stdout_handle = match child.stdout.take() {
+        Some(stream) => {
+            let flag = Arc::clone(&limit_hit);
+            match thread::Builder::new()
+                .name("skills-stdout".into())
+                .spawn(move || read_bounded_stream(stream, stdout_cap, &flag))
+            {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    kill_child(&mut child, pid);
+                    let _ = child.wait();
+                    return Err(SkillsError::io(
+                        format!("spawning stdout reader for {context}"),
+                        e,
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
+    let stderr_handle = match child.stderr.take() {
+        Some(stream) => {
+            let flag = Arc::clone(&limit_hit);
+            match thread::Builder::new()
+                .name("skills-stderr".into())
+                .spawn(move || read_bounded_stream(stream, stderr_cap, &flag))
+            {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    kill_child(&mut child, pid);
+                    let _ = child.wait();
+                    let _ = join_stream_reader(stdout_handle);
+                    return Err(SkillsError::io(
+                        format!("spawning stderr reader for {context}"),
+                        e,
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if limit_hit.load(Ordering::Acquire) {
+                    kill_child(&mut child, pid);
+                    break child
+                        .wait()
+                        .map_err(|e| SkillsError::io(format!("waiting for {context}"), e))?;
+                }
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    kill_child(&mut child, pid);
+                    break child
+                        .wait()
+                        .map_err(|e| SkillsError::io(format!("waiting for {context}"), e))?;
+                }
+                thread::sleep(POLL_INTERVAL);
+            }
+            Err(e) => {
+                kill_child(&mut child, pid);
+                let _ = child.wait();
+                return Err(SkillsError::io(format!("waiting for {context}"), e));
+            }
+        }
+    };
+
+    let (stdout, stdout_truncated) = join_stream_reader(stdout_handle);
+    let (stderr, stderr_truncated) = join_stream_reader(stderr_handle);
+
+    Ok(BoundedOutput {
+        status,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+        timed_out,
+    })
+}
+
+fn read_bounded_stream<R: Read>(
+    mut reader: R,
+    cap: usize,
+    limit_hit: &AtomicBool,
+) -> (Vec<u8>, bool) {
+    let mut buf = Vec::with_capacity(cap.min(STREAM_CHUNK_SIZE));
+    let mut chunk = [0u8; STREAM_CHUNK_SIZE];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return (buf, false),
+            Ok(n) => {
+                let remaining = cap.saturating_sub(buf.len());
+                let take = n.min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if n > remaining {
+                    limit_hit.store(true, Ordering::Release);
+                    return (buf, true);
+                }
+            }
+            Err(_) => return (buf, false),
+        }
+    }
+}
+
+fn join_stream_reader(handle: Option<thread::JoinHandle<(Vec<u8>, bool)>>) -> (Vec<u8>, bool) {
+    match handle {
+        Some(h) => h.join().unwrap_or_else(|_| (Vec::new(), false)),
+        None => (Vec::new(), false),
+    }
+}
+
+fn kill_child(child: &mut Child, pid: u32) {
+    #[cfg(unix)]
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: `pid` is the process group leader created by `process_group(0)`.
+        // Sending `SIGKILL` to the group terminates the child and any descendants.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+
+    let _ = child.kill();
+}
 
 pub(crate) fn is_full_commit_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -415,5 +592,42 @@ mod tests {
             fs::read_to_string(clone_dir.join("README.md")).unwrap(),
             "v1\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_captures_normal_output() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf 'hello out'; printf 'hello err' >&2"]);
+        let out = run_bounded(&mut cmd, 1024, 1024, Duration::from_secs(5), "sh echo").unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"hello out");
+        assert_eq!(out.stderr, b"hello err");
+        assert!(!out.stdout_truncated);
+        assert!(!out.stderr_truncated);
+        assert!(!out.timed_out);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_kills_process_exceeding_output_cap() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "while true; do printf '0123456789abcdef' >&2; done"]);
+        let out = run_bounded(&mut cmd, 1024, 256, Duration::from_secs(5), "sh spew").unwrap();
+        assert!(out.stderr_truncated);
+        assert_eq!(out.stderr.len(), 256);
+        assert!(!out.timed_out);
+        assert!(!out.status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_enforces_timeout() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 10"]);
+        let out =
+            run_bounded(&mut cmd, 1024, 1024, Duration::from_millis(100), "sh sleep").unwrap();
+        assert!(out.timed_out);
+        assert!(!out.status.success());
     }
 }
