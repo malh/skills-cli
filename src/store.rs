@@ -10,9 +10,10 @@ use crate::config::assert_safe_name;
 use crate::discovery::{copy_skill_dir_rejecting_symlinks, discover_skills, rewrite_skill_md_name};
 use crate::error::{Result, SkillsError};
 use crate::fsutil::{
+    assert_no_symlinks_or_special_bits, clear_dir_special_bits, copy_file_no_follow_sanitized,
     ensure_real_dir_chain, private_system_tempdir, private_tempdir_in,
     private_tempdir_in_with_prefix, reject_symlink, remove_dir_tree_no_follow,
-    resolve_trusted_root, sanitize_mode, verify_existing_real_dir, verify_existing_real_dir_chain,
+    resolve_trusted_root, verify_existing_real_dir, verify_existing_real_dir_chain,
 };
 use crate::git::{clone_and_checkout, get_local_git_head, resolve_remote_commit};
 use crate::hash::compute_skill_hash;
@@ -121,6 +122,7 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
     reject_symlink(dest)?;
     fs::create_dir(dest)
         .map_err(|e| SkillsError::io(format!("creating directory {}", dest.display()), e))?;
+    clear_dir_special_bits(dest)?;
     for entry in
         fs::read_dir(src).map_err(|e| SkillsError::io(format!("reading {}", src.display()), e))?
     {
@@ -137,13 +139,7 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
         if meta.file_type().is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else if meta.file_type().is_file() {
-            xx::file::copy(&src_path, &dst_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                let sanitized = sanitize_mode(meta.mode());
-                let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(sanitized));
-            }
+            copy_file_no_follow_sanitized(&src_path, &dst_path)?;
         }
     }
     Ok(())
@@ -199,10 +195,7 @@ pub(crate) fn stage_and_install_repo(options: StageRepoOptions<'_>) -> Result<St
         let head = get_local_git_head(&path);
         (path, head)
     } else {
-        let tmp = tempfile::Builder::new()
-            .prefix("skills-clone-")
-            .tempdir()
-            .map_err(|e| SkillsError::io("creating temp clone dir", e))?;
+        let tmp = private_system_tempdir("skills-clone-")?;
         let dest = tmp.path().join("repo");
         let commit = clone_and_checkout(&parsed, requested_ref, &dest)?;
         _clone_tmp = Some(tmp);
@@ -397,6 +390,7 @@ pub(crate) fn stage_and_install_repo(options: StageRepoOptions<'_>) -> Result<St
     let mut locked_skills = BTreeMap::new();
 
     for staged in &staged_skills {
+        assert_no_symlinks_or_special_bits(&staged.staged_path)?;
         new_skill_names.insert(staged.skill_name.clone());
         let dest_skill_dir = repo_store_dir.join(&staged.skill_name);
         replace_dir_atomic(&staged.staged_path, &dest_skill_dir)?;
@@ -505,4 +499,44 @@ pub(crate) fn check_repo_on_disk(
         all_match: !any_missing && modified.is_empty(),
         modified,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn fallback_copy_dir_strips_special_bits_and_clone_tempdir_is_private() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        fs::create_dir_all(&src).unwrap();
+
+        let suid = src.join("tool.sh");
+        fs::write(&suid, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&suid, fs::Permissions::from_mode(0o4755)).unwrap();
+
+        let sgid = src.join("helper.sh");
+        fs::write(&sgid, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&sgid, fs::Permissions::from_mode(0o2755)).unwrap();
+
+        copy_dir_recursive(&src, &dst).unwrap();
+
+        let suid_mode = fs::symlink_metadata(dst.join("tool.sh")).unwrap().mode();
+        let sgid_mode = fs::symlink_metadata(dst.join("helper.sh")).unwrap().mode();
+        assert_eq!(suid_mode & 0o7000, 0);
+        assert_eq!(suid_mode & 0o777, 0o755);
+        assert_eq!(sgid_mode & 0o7000, 0);
+        assert_eq!(sgid_mode & 0o777, 0o755);
+
+        let clone_tmp = private_system_tempdir("skills-clone-").unwrap();
+        assert_eq!(
+            fs::symlink_metadata(clone_tmp.path()).unwrap().mode() & 0o777,
+            0o700
+        );
+    }
 }

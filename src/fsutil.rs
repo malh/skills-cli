@@ -192,12 +192,50 @@ pub(crate) fn private_tempdir_in_with_prefix(parent: &Path, prefix: &str) -> Res
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    builder.tempdir_in(parent).map_err(|err| {
+    let dir = builder.tempdir_in(parent).map_err(|err| {
         SkillsError::io(
             format!("creating private temp directory in {}", parent.display()),
             err,
         )
-    })
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Explicitly chmod to 0o700 so a setgid parent directory on Linux
+        // cannot propagate S_ISGID into the private staging directory.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).map_err(|err| {
+            SkillsError::io(
+                format!("restricting temp directory {}", dir.path().display()),
+                err,
+            )
+        })?;
+    }
+    Ok(dir)
+}
+
+/// Clears any inherited setuid/setgid/sticky bits on an existing directory
+/// (e.g. when a parent directory on Linux has `S_ISGID` set).
+pub(crate) fn clear_dir_special_bits(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = fs::symlink_metadata(dir)
+            .map_err(|err| SkillsError::io(format!("inspecting {}", dir.display()), err))?;
+        if meta.file_type().is_symlink() {
+            return Err(SkillsError::UnsafeSymlink {
+                path: dir.to_path_buf(),
+            });
+        }
+        let raw_mode = meta.mode();
+        if raw_mode & 0o7000 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(sanitize_mode(raw_mode))).map_err(
+                |err| SkillsError::io(format!("sanitizing permissions on {}", dir.display()), err),
+            )?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// Creates a private (`0o700` on Unix) temporary directory in the system temp dir.
@@ -267,6 +305,145 @@ pub(crate) fn remove_store_subdir_contained(
         return Ok(());
     };
     remove_dir_tree_no_follow(&verified_dir)
+}
+
+/// Copies a single regular file from `src` to `dest` using open-then-inspect:
+/// opens `src` with `O_NOFOLLOW` on Unix, verifies via the opened handle's
+/// metadata (`fstat`) that it is a regular file, creates `dest` exclusively
+/// (`create_new` + `O_NOFOLLOW` + `0o600` on Unix), copies from the opened
+/// handle, and applies `sanitize_mode` from the `fstat`'d mode.
+pub(crate) fn copy_file_no_follow_sanitized(src: &Path, dest: &Path) -> Result<()> {
+    reject_symlink(dest)?;
+
+    let mut src_opts = OpenOptions::new();
+    src_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        src_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(src)
+            .map_err(|err| SkillsError::io(format!("inspecting {}", src.display()), err))?;
+        if meta.file_type().is_symlink() {
+            return Err(SkillsError::SymlinkRejected {
+                path: src.to_path_buf(),
+            });
+        }
+    }
+
+    let mut src_file = src_opts.open(src).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return SkillsError::SymlinkRejected {
+                path: src.to_path_buf(),
+            };
+        }
+        SkillsError::io(format!("opening {}", src.display()), err)
+    })?;
+
+    let src_meta = src_file
+        .metadata()
+        .map_err(|err| SkillsError::io(format!("fstat {}", src.display()), err))?;
+    if !src_meta.file_type().is_file() {
+        return Err(SkillsError::io(
+            format!("copying {}", src.display()),
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source entry is not a regular file",
+            ),
+        ));
+    }
+
+    let mut dst_opts = OpenOptions::new();
+    dst_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        dst_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let mut dst_file = dst_opts
+        .open(dest)
+        .map_err(|err| SkillsError::io(format!("creating {}", dest.display()), err))?;
+
+    let copy_res = (|| -> io::Result<()> {
+        io::copy(&mut src_file, &mut dst_file)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mode = sanitize_mode(src_meta.mode());
+            dst_file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    })();
+
+    drop(dst_file);
+
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(dest);
+        return Err(SkillsError::io(
+            format!("copying {} to {}", src.display(), dest.display()),
+            err,
+        ));
+    }
+
+    Ok(())
+}
+
+/// Recursively verifies that `dir` contains no symlinks and (on Unix) no
+/// setuid/setgid/sticky mode bits (`0o7000`). Used as a pre-publish safety
+/// assertion before moving a staged skill into the store.
+pub(crate) fn assert_no_symlinks_or_special_bits(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|err| SkillsError::io(format!("inspecting {}", dir.display()), err))?;
+    if meta.file_type().is_symlink() {
+        return Err(SkillsError::SymlinkRejected {
+            path: dir.to_path_buf(),
+        });
+    }
+    check_no_special_bits(dir, &meta)?;
+    if !meta.file_type().is_dir() {
+        return Ok(());
+    }
+
+    for entry in fs::read_dir(dir)
+        .map_err(|err| SkillsError::io(format!("reading {}", dir.display()), err))?
+    {
+        let entry = entry
+            .map_err(|err| SkillsError::io(format!("reading entry in {}", dir.display()), err))?;
+        let path = entry.path();
+        let entry_meta = fs::symlink_metadata(&path)
+            .map_err(|err| SkillsError::io(format!("inspecting {}", path.display()), err))?;
+        if entry_meta.file_type().is_symlink() {
+            return Err(SkillsError::SymlinkRejected { path });
+        }
+        check_no_special_bits(&path, &entry_meta)?;
+        if entry_meta.file_type().is_dir() {
+            assert_no_symlinks_or_special_bits(&path)?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_no_special_bits(path: &Path, meta: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let special = meta.mode() & 0o7000;
+    if special != 0 {
+        return Err(SkillsError::PrivilegedModeRejected {
+            path: path.to_path_buf(),
+            mode: meta.mode() & 0o7777,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_no_special_bits(_path: &Path, _meta: &fs::Metadata) -> Result<()> {
+    Ok(())
 }
 
 /// Atomically writes `bytes` to `dest` via an exclusively created temporary file
@@ -537,5 +714,64 @@ mod tests {
             fs::symlink_metadata(&existing).unwrap().mode() & 0o777,
             0o640
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_file_no_follow_sanitized_rejects_symlinks_and_strips_special_bits() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+
+        let src = root.join("src.bin");
+        fs::write(&src, b"payload").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o4755)).unwrap();
+
+        let dst = root.join("dst.bin");
+        copy_file_no_follow_sanitized(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"payload");
+        let dst_mode = fs::symlink_metadata(&dst).unwrap().mode();
+        assert_eq!(dst_mode & 0o7000, 0);
+        assert_eq!(dst_mode & 0o777, 0o755);
+
+        // Symlink source is rejected at open time (O_NOFOLLOW -> ELOOP -> SymlinkRejected).
+        let link_src = root.join("link.bin");
+        symlink(&src, &link_src).unwrap();
+        let dst2 = root.join("dst2.bin");
+        assert!(matches!(
+            copy_file_no_follow_sanitized(&link_src, &dst2),
+            Err(SkillsError::SymlinkRejected { .. })
+        ));
+        assert!(!dst2.exists());
+
+        // assert_no_symlinks_or_special_bits catches special mode bits and symlinks.
+        let check_dir = root.join("staged");
+        fs::create_dir_all(&check_dir).unwrap();
+        let clean = check_dir.join("ok.txt");
+        fs::write(&clean, b"ok").unwrap();
+        assert_no_symlinks_or_special_bits(&check_dir).unwrap();
+
+        // Test setuid when the host filesystem/sandbox allows setting it, and
+        // always test sticky (0o1755) which is also part of the 0o7000 mask.
+        fs::set_permissions(&clean, fs::Permissions::from_mode(0o4755)).unwrap();
+        if fs::symlink_metadata(&clean).unwrap().mode() & 0o4000 != 0 {
+            assert!(matches!(
+                assert_no_symlinks_or_special_bits(&check_dir),
+                Err(SkillsError::PrivilegedModeRejected { .. })
+            ));
+        }
+        fs::set_permissions(&clean, fs::Permissions::from_mode(0o1755)).unwrap();
+        assert!(matches!(
+            assert_no_symlinks_or_special_bits(&check_dir),
+            Err(SkillsError::PrivilegedModeRejected { .. })
+        ));
+        fs::set_permissions(&clean, fs::Permissions::from_mode(0o644)).unwrap();
+
+        symlink(&src, check_dir.join("sneaky-link")).unwrap();
+        assert!(matches!(
+            assert_no_symlinks_or_special_bits(&check_dir),
+            Err(SkillsError::SymlinkRejected { .. })
+        ));
     }
 }
