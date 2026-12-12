@@ -4782,27 +4782,59 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     Err(last_err)
 }
 
-fn open_url_in_browser(url: &str) -> Result<(), String> {
-    let mut cmd = if cfg!(target_os = "macos") {
+#[derive(Debug, thiserror::Error)]
+enum BrowserOpenError {
+    #[error("Refusing to open empty URL or URL containing control characters")]
+    ControlChars,
+    #[error("Invalid URL: {0}")]
+    InvalidUrl(#[from] url::ParseError),
+    #[error("Refusing to open unsupported URL scheme \"{0}\"")]
+    UnsupportedScheme(String),
+    #[error("{0}")]
+    SpawnFailed(#[from] std::io::Error),
+}
+
+fn validate_browser_url(raw: &str) -> Result<String, BrowserOpenError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(BrowserOpenError::ControlChars);
+    }
+    let parsed = url::Url::parse(trimmed)?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(BrowserOpenError::UnsupportedScheme(
+            parsed.scheme().to_string(),
+        ));
+    }
+    Ok(parsed.as_str().to_string())
+}
+
+fn build_browser_command(validated_url: &str) -> Command {
+    if cfg!(target_os = "macos") {
         let mut c = Command::new("open");
-        c.arg(url);
+        c.arg(validated_url);
         c
     } else if cfg!(target_os = "windows") {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", "", url]);
+        // Avoid `cmd /C start` so shell metacharacters (&, |, ^, ") in URLs
+        // cannot be interpreted by cmd.exe.
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", validated_url]);
         c
     } else {
         let mut c = Command::new("xdg-open");
-        c.arg(url);
+        c.arg(validated_url);
         c
-    };
+    }
+}
+
+fn open_url_in_browser(url: &str) -> Result<(), BrowserOpenError> {
+    let validated = validate_browser_url(url)?;
+    let mut cmd = build_browser_command(&validated);
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .spawn()?;
+    Ok(())
 }
 
 fn resolve_repo_meta(source: &str, cwd: &Path) -> ResolvedRepoMeta {
@@ -4829,5 +4861,28 @@ fn resolve_repo_meta(source: &str, cwd: &Path) -> ResolvedRepoMeta {
         browse_url,
         subpath: parsed.subpath,
         is_local,
+    }
+}
+
+#[cfg(test)]
+mod browser_url_tests {
+    use super::*;
+
+    #[test]
+    fn validate_browser_url_allows_http_https_and_rejects_other_schemes_and_controls() {
+        let ok = validate_browser_url("https://example.com/a?b=1&c=2|echo^\"hi\"").unwrap();
+        assert!(ok.starts_with("https://example.com/"));
+        assert!(!ok.contains('"'));
+
+        assert!(validate_browser_url("http://example.com/path").is_ok());
+        assert!(validate_browser_url("file:///etc/passwd").is_err());
+        assert!(validate_browser_url("javascript:alert(1)").is_err());
+        assert!(validate_browser_url("https://example.com/\nwhoami").is_err());
+        assert!(validate_browser_url("").is_err());
+
+        let cmd = build_browser_command(&ok);
+        assert_ne!(cmd.get_program(), "cmd");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(args.iter().any(|a| *a == ok.as_str()));
     }
 }

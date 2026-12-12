@@ -5,6 +5,7 @@ use usage_rs::{Args, RunWith};
 
 use crate::cli::RunContext;
 use crate::error::Result;
+use crate::sanitize::{MAX_FIELD_CHARS, sanitize_terminal_field, strip_controls};
 use crate::search::{
     DEFAULT_SEARCH_LIMIT, SearchOptions, fetch_leaderboard, format_metric_count, search_skills,
 };
@@ -99,7 +100,8 @@ impl RunWith<&RunContext> for Search {
         }
 
         if report.results.is_empty() {
-            println!("No skills found matching \"{}\".", ui::bold(&report.query));
+            let safe_query = sanitize_terminal_field(&report.query, MAX_FIELD_CHARS);
+            println!("No skills found matching \"{}\".", ui::bold(&safe_query));
             print_warnings(&report);
             return Ok(ExitCode::SUCCESS);
         }
@@ -110,10 +112,11 @@ impl RunWith<&RunContext> for Search {
         }
 
         for item in &report.results {
+            let safe_name = sanitize_terminal_field(&item.name, MAX_FIELD_CHARS);
             let name_label = if item.official {
-                format!("{} ★", item.name)
+                format!("{safe_name} ★")
             } else {
-                item.name.clone()
+                safe_name
             };
             let metrics = format_metrics_cell(item);
             let providers = format_providers_cell(item);
@@ -131,7 +134,7 @@ impl RunWith<&RunContext> for Search {
 
             table.add_row(vec![
                 name_cell,
-                Cell::new(&item.source),
+                ui::safe_cell(&item.source),
                 Cell::new(metrics).fg(ui::TABLE_MUTED),
                 Cell::new(providers).fg(ui::TABLE_MUTED),
                 status_cell,
@@ -141,18 +144,21 @@ impl RunWith<&RunContext> for Search {
         ui::print_table(table);
 
         if let Some(first) = report.results.first() {
-            let cmd = if ctx.scope == InstallScope::Global {
-                first
-                    .install_command
-                    .replacen("skills add ", "skills -g add ", 1)
-            } else {
-                first.install_command.clone()
-            };
+            let cmd = format_install_suggestion(&first.install_command, ctx.scope);
             println!("\n{} {}", ui::dim("Install:"), ui::accent(&cmd));
         }
         print_warnings(&report);
 
         Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn format_install_suggestion(raw_cmd: &str, scope: InstallScope) -> String {
+    let clean = strip_controls(raw_cmd);
+    if scope == InstallScope::Global {
+        clean.replacen("skills add ", "skills -g add ", 1)
+    } else {
+        clean.into_owned()
     }
 }
 
@@ -198,13 +204,54 @@ fn format_providers_cell(item: &SearchResult) -> String {
         .join("+")
 }
 
+fn format_warning_line(provider: impl std::fmt::Display, message: &str) -> String {
+    let safe_message = sanitize_terminal_field(message, MAX_FIELD_CHARS);
+    format!("{} {}: {safe_message}", ui::warn_bold("warning:"), provider)
+}
+
 fn print_warnings(report: &SearchReport) {
     for w in &report.warnings {
-        eprintln!(
-            "{} {}: {}",
-            ui::warn_bold("warning:"),
-            w.provider,
-            w.message
+        eprintln!("{}", format_warning_line(w.provider, &w.message));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn search_output_helpers_strip_terminal_controls_and_bound_table_memory() {
+        let dirty_cmd =
+            "skills add \x1b[31mevil\x1b[0m \x1b]8;;https://evil.test\x07click\x1b]8;;\x07\u{202e}";
+        let suggestion = format_install_suggestion(dirty_cmd, InstallScope::Project);
+        assert!(!suggestion.contains('\x1b'));
+        assert!(!suggestion.contains('\u{202e}'));
+
+        let warn_line = format_warning_line(
+            "skills.sh",
+            "\x1b[2J\x1b]0;pwned\x07bad error\r\nnext line\u{2066}",
         );
+        // After stripping trusted styling from warn_bold, no attacker controls remain.
+        let stripped = console::strip_ansi_codes(&warn_line);
+        assert!(!stripped.contains('\x1b'));
+        assert!(!stripped.contains('\x07'));
+        assert!(!stripped.contains('\n'));
+        assert!(!stripped.contains('\u{2066}'));
+        assert!(stripped.contains("bad errornext line"));
+
+        // Pathological 1 MB field with 10k ANSI escapes + newlines must sanitize and render fast.
+        let pathological = "\x1b[31mA\n".repeat(10_000) + &"x".repeat(1_000_000);
+        let start = Instant::now();
+        let mut table = ui::borderless_table();
+        table.add_row(vec![
+            ui::safe_cell(&pathological),
+            ui::safe_cell("owner/repo"),
+        ]);
+        let rendered = table.to_string();
+        assert!(start.elapsed().as_secs() < 2);
+        assert!(!rendered.contains('\x1b'));
+        assert!(rendered.len() < 2048);
     }
 }
