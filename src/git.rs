@@ -288,7 +288,18 @@ fn kill_child(child: &mut Child, pid: u32) {
             libc::killpg(pid as libc::pid_t, libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if pid > 0 {
+        // Terminate the entire Windows process tree so helper processes
+        // (e.g. `git-remote-https` or `git` under `gh`) are not orphaned.
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = pid;
 
     let _ = child.kill();
@@ -314,7 +325,8 @@ where
     }
     cmd.args(&args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never");
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_LFS_SKIP_SMUDGE", "1");
 
     run_bounded(
         &mut cmd,
@@ -626,7 +638,18 @@ fn inspect_and_checkout_commit(
     .map_err(CloneFailure::Policy)?;
     run_git_checked(
         Some(repo_dir),
-        ["checkout", "--quiet", "--detach", rev],
+        [
+            "-c",
+            "filter.lfs.smudge=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.required=false",
+            "checkout",
+            "--quiet",
+            "--detach",
+            rev,
+        ],
         &format!("git checkout {rev}"),
     )
     .map_err(CloneFailure::Transport)?;
