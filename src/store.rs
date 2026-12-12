@@ -20,6 +20,10 @@ use crate::hash::compute_skill_hash;
 use crate::source::{SourceType, parse_source};
 use crate::types::{LockedRepo, LockedSkill, RepoConfig};
 
+pub(crate) fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub(crate) struct StageRepoOptions<'a> {
     pub cwd: &'a Path,
     pub store_dir: &'a str,
@@ -27,6 +31,9 @@ pub(crate) struct StageRepoOptions<'a> {
     pub repo_config: &'a RepoConfig,
     /// Pin to an exact commit (e.g. from skills-cli.lock during install).
     pub pinned_commit: Option<&'a str>,
+    /// If provided, enforces that source resolution does not change source kind
+    /// (e.g. preventing a locked remote source from resolving to a local dir).
+    pub expected_source_type: Option<SourceType>,
     /// If provided, verifies exact skill set & computed hashes before writing to disk (`--frozen`).
     pub expected_hashes: Option<&'a BTreeMap<String, String>>,
 }
@@ -171,6 +178,17 @@ pub(crate) fn stage_and_install_repo(options: StageRepoOptions<'_>) -> Result<St
     );
 
     let parsed = parse_source(&options.repo_config.source, options.cwd)?;
+    if let Some(expected_type) = options.expected_source_type
+        && parsed.source_type != expected_type
+    {
+        return Err(SkillsError::InvalidSource {
+            input: options.repo_config.source.clone(),
+            reason: format!(
+                "source resolved as {:?} but lockfile recorded {:?}",
+                parsed.source_type, expected_type
+            ),
+        });
+    }
     let requested_ref = if parsed.source_type == SourceType::Local {
         None
     } else {
@@ -471,11 +489,17 @@ pub(crate) fn check_repo_on_disk(
     repo_name: &str,
     locked_repo: &LockedRepo,
 ) -> Result<RepoDiskCheck> {
+    if locked_repo.skills.is_empty() {
+        return Ok(RepoDiskCheck {
+            all_match: false,
+            modified: Vec::new(),
+        });
+    }
     let trusted_cwd = resolve_trusted_root(cwd)?;
     let repo_rel = Path::new(store_dir).join(repo_name);
     let Some(repo_store_dir) = verify_existing_real_dir_chain(&trusted_cwd, &repo_rel)? else {
         return Ok(RepoDiskCheck {
-            all_match: locked_repo.skills.is_empty(),
+            all_match: false,
             modified: Vec::new(),
         });
     };
@@ -489,8 +513,12 @@ pub(crate) fn check_repo_on_disk(
             any_missing = true;
             continue;
         };
+        if !is_valid_sha256_hex(&locked_skill.computed_hash) {
+            modified.push(skill_name.clone());
+            continue;
+        }
         let actual_hash = compute_skill_hash(&skill_dir)?;
-        if !locked_skill.computed_hash.is_empty() && actual_hash != locked_skill.computed_hash {
+        if actual_hash != locked_skill.computed_hash {
             modified.push(skill_name.clone());
         }
     }

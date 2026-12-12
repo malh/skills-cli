@@ -20,11 +20,24 @@ pub(crate) struct ParsedSource {
     pub github_owner_repo: Option<(String, String)>,
 }
 
+fn is_explicit_remote_syntax(source: &str) -> bool {
+    source.starts_with("github:")
+        || source.starts_with("gitlab:")
+        || source.starts_with("git@")
+        || source.contains("://")
+}
+
 pub(crate) fn looks_like_local_path(source: &str, cwd: &Path) -> bool {
+    if is_explicit_remote_syntax(source) {
+        return false;
+    }
     if is_explicit_local_prefix(source) {
         return true;
     }
-    !source.contains("://") && !source.starts_with("git@") && cwd.join(source).exists()
+    // Never let a workspace directory matching `owner/repo` shorthand silently
+    // shadow a remote GitHub shorthand; require `./owner/repo` for local paths
+    // with a slash.
+    !source.contains('/') && !source.contains('\\') && cwd.join(source).exists()
 }
 
 fn expand_tilde(source: &str) -> PathBuf {
@@ -389,5 +402,29 @@ mod tests {
 
         let tilde = parse_source("~", dir.path()).unwrap();
         assert_eq!(tilde.source_type, SourceType::Local);
+    }
+
+    #[test]
+    fn workspace_directories_cannot_shadow_remote_shorthand() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("owner/repo")).unwrap();
+        std::fs::create_dir_all(dir.path().join("github:foo/bar")).unwrap();
+        std::fs::create_dir_all(dir.path().join("gitlab:foo/bar")).unwrap();
+
+        let gh_prefixed = parse_source("github:foo/bar", dir.path()).unwrap();
+        assert_eq!(gh_prefixed.source_type, SourceType::Github);
+        assert_eq!(gh_prefixed.url, "https://github.com/foo/bar.git");
+
+        let gl_prefixed = parse_source("gitlab:foo/bar", dir.path()).unwrap();
+        assert_eq!(gl_prefixed.source_type, SourceType::Gitlab);
+        assert_eq!(gl_prefixed.url, "https://gitlab.com/foo/bar.git");
+
+        let bare_shorthand = parse_source("owner/repo", dir.path()).unwrap();
+        assert_eq!(bare_shorthand.source_type, SourceType::Github);
+        assert_eq!(bare_shorthand.url, "https://github.com/owner/repo.git");
+
+        // Explicit local prefix still resolves locally.
+        let explicit_local = parse_source("./owner/repo", dir.path()).unwrap();
+        assert_eq!(explicit_local.source_type, SourceType::Local);
     }
 }

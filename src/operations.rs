@@ -12,8 +12,9 @@ use crate::fsutil::remove_store_subdir_contained;
 use crate::git::{get_local_git_head, resolve_remote_commit};
 use crate::hash::compute_skill_hash;
 use crate::linker::{
-    SyncLinksOptions, collect_desired_links, find_stale_managed_links, inspect_skill_link_in,
-    path_to_slash_string, relative_path, resolve_lexical, sync_links,
+    SyncLinksOptions, collect_desired_links, collect_desired_links_with_mode,
+    find_stale_managed_links, inspect_skill_link_in, path_to_slash_string, relative_path,
+    resolve_lexical, sync_links,
 };
 use crate::mise::{
     MiseIntegrationMode, MiseUpsertResult, RenderMiseConfigOptions, run_mise_skills_sync,
@@ -21,7 +22,8 @@ use crate::mise::{
 };
 use crate::source::parse_source;
 use crate::store::{
-    StageRepoOptions, check_repo_on_disk, compile_exclude_set, stage_and_install_repo,
+    StageRepoOptions, check_repo_on_disk, compile_exclude_set, is_valid_sha256_hex,
+    stage_and_install_repo,
 };
 use crate::types::{
     CheckReport, DEFAULT_LINK_DIR, DEFAULT_STORE_DIR, LinkResult, ListReport, LockedRepo,
@@ -49,6 +51,18 @@ fn lock_mismatch_reason(
     }
 
     let parsed = parse_source(&repo_config.source, cwd)?;
+    if parsed.source_type != locked_repo.source_type {
+        return Ok(Some(format!(
+            "for \"{repo_name}\": source resolved as {:?} != locked {:?}",
+            parsed.source_type, locked_repo.source_type
+        )));
+    }
+    if parsed.source_type != SourceType::Local && parsed.url != locked_repo.url {
+        return Ok(Some(format!(
+            "for \"{repo_name}\": resolved URL \"{}\" != locked \"{}\"",
+            parsed.url, locked_repo.url
+        )));
+    }
     let effective_ref = repo_config.git_ref.as_deref().or(parsed.git_ref.as_deref());
     if effective_ref != locked_repo.git_ref.as_deref() {
         return Ok(Some(format!(
@@ -144,6 +158,12 @@ fn same_source_and_ref(
         return Ok(false);
     }
     let parsed = parse_source(&repo_config.source, cwd)?;
+    if parsed.source_type != locked_repo.source_type {
+        return Ok(false);
+    }
+    if parsed.source_type != SourceType::Local && parsed.url != locked_repo.url {
+        return Ok(false);
+    }
     let effective_ref = repo_config.git_ref.as_deref().or(parsed.git_ref.as_deref());
     Ok(effective_ref == locked_repo.git_ref.as_deref())
 }
@@ -306,6 +326,7 @@ pub fn add_repo(cwd: &Path, source: &str, options: AddRepoOptions<'_>) -> Result
         repo_name: &repo_name,
         repo_config: &repo_config,
         pinned_commit: None,
+        expected_source_type: None,
         expected_hashes: None,
     })?;
 
@@ -405,6 +426,7 @@ pub(crate) fn edit_repo(cwd: &Path, options: EditRepoOptions<'_>) -> Result<AddR
         repo_name: &repo_name,
         repo_config: &repo_config,
         pinned_commit: None,
+        expected_source_type: None,
         expected_hashes: None,
     })?;
 
@@ -512,6 +534,20 @@ pub fn install_all(cwd: &Path, options: InstallAllOptions) -> Result<InstallAllR
             return Err(SkillsError::FrozenLockfile { reason });
         }
 
+        if options.frozen
+            && let Some(lr) = &locked_repo
+        {
+            for (skill_name, locked_skill) in &lr.skills {
+                if !is_valid_sha256_hex(&locked_skill.computed_hash) {
+                    return Err(SkillsError::FrozenLockfile {
+                        reason: format!(
+                            "for \"{repo_name}/{skill_name}\": missing or invalid SHA-256 computedHash in skills-cli.lock"
+                        ),
+                    });
+                }
+            }
+        }
+
         let full_lock_match = mismatch.is_none();
         if full_lock_match
             && let Some(lr) = &locked_repo
@@ -539,9 +575,19 @@ pub fn install_all(cwd: &Path, options: InstallAllOptions) -> Result<InstallAllR
             None
         };
 
-        let pinned_commit = match &locked_repo {
-            Some(lr) if same_source_and_ref(cwd, repo_config, lr)? => lr.commit.as_deref(),
-            _ => None,
+        let same_locked_source = match &locked_repo {
+            Some(lr) => same_source_and_ref(cwd, repo_config, lr)?,
+            None => false,
+        };
+        let pinned_commit = if same_locked_source {
+            locked_repo.as_ref().and_then(|lr| lr.commit.as_deref())
+        } else {
+            None
+        };
+        let expected_source_type = if options.frozen || same_locked_source {
+            locked_repo.as_ref().map(|lr| lr.source_type)
+        } else {
+            None
         };
         let staged = stage_and_install_repo(StageRepoOptions {
             cwd,
@@ -549,6 +595,7 @@ pub fn install_all(cwd: &Path, options: InstallAllOptions) -> Result<InstallAllR
             repo_name,
             repo_config,
             pinned_commit,
+            expected_source_type,
             expected_hashes: expected_hashes.as_ref(),
         })?;
 
@@ -583,7 +630,7 @@ pub fn install_all(cwd: &Path, options: InstallAllOptions) -> Result<InstallAllR
 
     if !options.no_link {
         // Validate link plan (including cross-repo collisions) before persisting skills-cli.lock.
-        collect_desired_links(cwd, &manifest, Some(&lock))?;
+        collect_desired_links_with_mode(cwd, &manifest, Some(&lock), options.frozen)?;
     }
 
     if !options.frozen {
@@ -595,7 +642,10 @@ pub fn install_all(cwd: &Path, options: InstallAllOptions) -> Result<InstallAllR
             cwd,
             &manifest,
             Some(&lock),
-            SyncLinksOptions::default(),
+            SyncLinksOptions {
+                frozen: options.frozen,
+                ..Default::default()
+            },
         )?)
     } else {
         None
@@ -917,6 +967,10 @@ pub fn update_repos(cwd: &Path, options: UpdateOptions) -> Result<UpdateResult> 
             repo_name: &repo_name,
             repo_config,
             pinned_commit: None,
+            expected_source_type: locked_repo
+                .as_ref()
+                .filter(|lr| lr.source == repo_config.source)
+                .map(|lr| lr.source_type),
             expected_hashes: None,
         })?;
 
@@ -985,6 +1039,7 @@ pub fn link_project(cwd: &Path, options: LinkProjectOptions) -> Result<LinkResul
         SyncLinksOptions {
             dry_run: options.dry_run,
             prune: options.prune,
+            frozen: false,
         },
     )?;
 
