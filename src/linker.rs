@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -126,6 +126,12 @@ pub(crate) fn collect_desired_links(
     collect_desired_links_with_mode(cwd, manifest, lock, false)
 }
 
+/// Normalizes a link name for case-insensitive and Windows trailing-dot/space
+/// collision detection across all platforms (failing closed on aliases).
+fn fold_link_name(name: &str) -> String {
+    name.trim_end_matches(['.', ' ']).to_lowercase()
+}
+
 pub(crate) fn collect_desired_links_with_mode(
     cwd: &Path,
     manifest: &SkillsManifest,
@@ -134,6 +140,7 @@ pub(crate) fn collect_desired_links_with_mode(
 ) -> Result<BTreeMap<String, DesiredLink>> {
     let store_root = resolve_lexical(cwd, Path::new(&manifest.store_dir));
     let mut desired: BTreeMap<String, DesiredLink> = BTreeMap::new();
+    let mut seen_folded: BTreeMap<String, (String, String)> = BTreeMap::new();
 
     for repo_name in manifest.repos.keys() {
         let repo_store_dir = store_root.join(repo_name);
@@ -178,15 +185,17 @@ pub(crate) fn collect_desired_links_with_mode(
         }
         for (skill, link_name) in entries {
             let target_abs = repo_store_dir.join(&skill);
-            if let Some(existing) = desired.get(&link_name) {
+            let folded = fold_link_name(&link_name);
+            if let Some((existing_repo, existing_skill)) = seen_folded.get(&folded) {
                 return Err(SkillsError::LinkCollision(Box::new(LinkCollisionError {
                     link_name,
-                    existing_repo: existing.repo.clone(),
-                    existing_skill: existing.skill.clone(),
+                    existing_repo: existing_repo.clone(),
+                    existing_skill: existing_skill.clone(),
                     new_repo: repo_name.clone(),
                     new_skill: skill,
                 })));
             }
+            seen_folded.insert(folded, (repo_name.clone(), skill.clone()));
             desired.insert(
                 link_name.clone(),
                 DesiredLink {
@@ -479,6 +488,8 @@ pub(crate) fn sync_links(
         ensure_real_dir_chain(&trusted_cwd, Path::new(&manifest.link_dir))?
     };
 
+    let desired_folded: BTreeSet<String> = desired.keys().map(|k| fold_link_name(k)).collect();
+
     if link_root.exists() {
         let mut existing_entries: Vec<_> = fs::read_dir(&link_root)
             .map_err(|e| SkillsError::io(format!("reading {}", link_root.display()), e))?
@@ -492,11 +503,12 @@ pub(crate) fn sync_links(
             let Some(name) = file_name.to_str() else {
                 continue;
             };
+            let folded = fold_link_name(name);
             let meta = fs::symlink_metadata(&entry_path)
                 .map_err(|e| SkillsError::io(format!("lstat {}", entry_path.display()), e))?;
 
             if !meta.file_type().is_symlink() {
-                if desired.contains_key(name) {
+                if desired_folded.contains(&folded) {
                     let rel_entry = path_to_slash_string(&relative_path(&trusted_cwd, &entry_path));
                     return Err(SkillsError::LinkPathOccupied {
                         link_name: name.to_string(),
@@ -511,7 +523,7 @@ pub(crate) fn sync_links(
             let managed = is_managed_symlink(&store_root, &link_root, &entry_path, &raw_target);
 
             if !managed {
-                if desired.contains_key(name) {
+                if desired_folded.contains(&folded) {
                     let rel_entry = path_to_slash_string(&relative_path(&trusted_cwd, &entry_path));
                     return Err(SkillsError::UnmanagedSymlinkCollision {
                         link_name: name.to_string(),
@@ -546,8 +558,36 @@ pub(crate) fn sync_links(
         let rel_target = path_to_slash_string(&rel_target_path);
 
         let existing_raw = match fs::symlink_metadata(&link_path) {
-            Ok(meta) if meta.file_type().is_symlink() => fs::read_link(&link_path).ok(),
-            _ => None,
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let raw = fs::read_link(&link_path)
+                    .map_err(|e| SkillsError::io(format!("readlink {}", link_path.display()), e))?;
+                // Re-verify ownership of the actual destination entry before any
+                // replacement so case-insensitive filesystems can never replace
+                // an unmanaged external symlink.
+                if !is_managed_symlink(&store_root, &link_root, &link_path, &raw) {
+                    let rel_entry = path_to_slash_string(&relative_path(&trusted_cwd, &link_path));
+                    return Err(SkillsError::UnmanagedSymlinkCollision {
+                        link_name: entry.link_name.clone(),
+                        path: rel_entry,
+                        target: raw,
+                    });
+                }
+                Some(raw)
+            }
+            Ok(_) => {
+                let rel_entry = path_to_slash_string(&relative_path(&trusted_cwd, &link_path));
+                return Err(SkillsError::LinkPathOccupied {
+                    link_name: entry.link_name.clone(),
+                    path: rel_entry,
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(SkillsError::io(
+                    format!("lstat {}", link_path.display()),
+                    err,
+                ));
+            }
         };
 
         if existing_raw
@@ -771,5 +811,116 @@ mod tests {
         let non_frozen_desired =
             collect_desired_links_with_mode(&root, &manifest, Some(&lock), false).unwrap();
         assert!(non_frozen_desired.contains_key("unrecorded"));
+    }
+
+    #[test]
+    fn case_aliased_desired_links_and_unmanaged_links_are_rejected() {
+        use crate::types::{LockedRepo, LockedSkill, RepoConfig, SourceType};
+
+        let project = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let root = fs::canonicalize(project.path()).unwrap();
+        let outside_skill = fs::canonicalize(outside.path()).unwrap().join("ext");
+        fs::create_dir_all(&outside_skill).unwrap();
+
+        fs::create_dir_all(root.join(".agent/repo-a/Skill")).unwrap();
+        fs::create_dir_all(root.join(".agent/repo-b/skill")).unwrap();
+
+        let mk_repo = |name: &str| RepoConfig {
+            source: format!("owner/{name}"),
+            git_ref: None,
+            skills: None,
+            exclude: None,
+            rename: None,
+        };
+        let mk_locked = |name: &str, skill: &str| {
+            let mut skills = BTreeMap::new();
+            skills.insert(
+                skill.to_string(),
+                LockedSkill {
+                    source_name: skill.to_string(),
+                    link_name: skill.to_string(),
+                    computed_hash: "a".repeat(64),
+                    source_path: Some(format!("skills/{skill}")),
+                },
+            );
+            LockedRepo {
+                source: format!("owner/{name}"),
+                source_type: SourceType::Github,
+                url: format!("https://github.com/owner/{name}.git"),
+                git_ref: None,
+                commit: None,
+                skills,
+            }
+        };
+
+        // 1. Cross-repo case-variant collision (`Skill` vs `skill`) -> LinkCollision
+        let mut repos = BTreeMap::new();
+        repos.insert("repo-a".to_string(), mk_repo("repo-a"));
+        repos.insert("repo-b".to_string(), mk_repo("repo-b"));
+        let manifest_two = SkillsManifest {
+            store_dir: ".agent".to_string(),
+            link_dir: ".agents/skills".to_string(),
+            repos,
+        };
+        let mut locked_two = BTreeMap::new();
+        locked_two.insert("repo-a".to_string(), mk_locked("repo-a", "Skill"));
+        locked_two.insert("repo-b".to_string(), mk_locked("repo-b", "skill"));
+        let lock_two = SkillsLock {
+            version: 2,
+            repos: locked_two,
+        };
+
+        let collision = collect_desired_links(&root, &manifest_two, Some(&lock_two)).unwrap_err();
+        assert!(
+            matches!(collision, SkillsError::LinkCollision(_)),
+            "expected LinkCollision, got {collision:?}"
+        );
+
+        // 2. Existing unmanaged external symlink `Skill` vs desired `skill` -> UnmanagedSymlinkCollision
+        let link_dir = root.join(".agents/skills");
+        fs::create_dir_all(&link_dir).unwrap();
+        let ext_link = link_dir.join("Skill");
+        symlink(&outside_skill, &ext_link).unwrap();
+
+        let mut repos_one = BTreeMap::new();
+        repos_one.insert("repo-b".to_string(), mk_repo("repo-b"));
+        let manifest_one = SkillsManifest {
+            store_dir: ".agent".to_string(),
+            link_dir: ".agents/skills".to_string(),
+            repos: repos_one,
+        };
+        let mut locked_one = BTreeMap::new();
+        locked_one.insert("repo-b".to_string(), mk_locked("repo-b", "skill"));
+        let lock_one = SkillsLock {
+            version: 2,
+            repos: locked_one,
+        };
+
+        let err = sync_links(
+            &root,
+            &manifest_one,
+            Some(&lock_one),
+            SyncLinksOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SkillsError::UnmanagedSymlinkCollision { .. }),
+            "expected UnmanagedSymlinkCollision, got {err:?}"
+        );
+        // External symlink must remain untouched.
+        assert_eq!(fs::read_link(&ext_link).unwrap(), outside_skill);
+
+        // 3. Windows trailing-dot alias (`report.` vs `report`) -> LinkCollision
+        let mut locked_dot = BTreeMap::new();
+        locked_dot.insert("repo-a".to_string(), mk_locked("repo-a", "report."));
+        locked_dot.insert("repo-b".to_string(), mk_locked("repo-b", "report"));
+        let lock_dot = SkillsLock {
+            version: 2,
+            repos: locked_dot,
+        };
+        let dot_collision =
+            collect_desired_links(&root, &manifest_two, Some(&lock_dot)).unwrap_err();
+        assert!(matches!(dot_collision, SkillsError::LinkCollision(_)));
     }
 }
