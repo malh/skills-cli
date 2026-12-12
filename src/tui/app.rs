@@ -943,6 +943,46 @@ pub(crate) enum DiscoverPreviewState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiscoverRenderedPreviewKey {
+    pub(crate) content: String,
+    pub(crate) pane_width: usize,
+    pub(crate) theme_gen: Generation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct DiscoverRenderedPreviewCache {
+    pub(crate) key: Option<DiscoverRenderedPreviewKey>,
+    pub(crate) lines: Vec<Line<'static>>,
+}
+
+impl DiscoverRenderedPreviewCache {
+    /// Returns cached pre-wrapped Markdown preview lines for `(content, theme, pane_width)`,
+    /// avoiding repeated parsing and layout on unchanged Discover redraws.
+    pub(crate) fn get_or_render(
+        &mut self,
+        content: &str,
+        theme: Theme,
+        pane_width: usize,
+    ) -> &[Line<'static>] {
+        let theme_gen = theme.generation();
+        let cache_hit = self.key.as_ref().is_some_and(|k| {
+            k.pane_width == pane_width && k.theme_gen == theme_gen && k.content == content
+        });
+        if !cache_hit {
+            let parsed = parse_skill_doc(content);
+            let rendered = render_skill_doc_with_metadata(&parsed, theme, pane_width);
+            self.lines = rendered.lines;
+            self.key = Some(DiscoverRenderedPreviewKey {
+                content: content.to_string(),
+                pane_width,
+                theme_gen,
+            });
+        }
+        &self.lines
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DiscoverState {
     pub(crate) query: TextInput,
     pub(crate) search_focused: bool,
@@ -957,6 +997,7 @@ pub(crate) struct DiscoverState {
     pub(crate) max_preview_scroll: u16,
     pub(crate) preview: DiscoverPreviewState,
     pub(crate) preview_cache: BTreeMap<(String, Option<String>), Result<SkillPreview, String>>,
+    pub(crate) rendered_preview_cache: DiscoverRenderedPreviewCache,
     pub(crate) searching: bool,
     pub(crate) showing_remote_results: bool,
     pub(crate) spinner_tick: usize,
@@ -986,6 +1027,7 @@ impl Default for DiscoverState {
             max_preview_scroll: 0,
             preview: DiscoverPreviewState::Idle,
             preview_cache: BTreeMap::new(),
+            rendered_preview_cache: DiscoverRenderedPreviewCache::default(),
             searching: false,
             showing_remote_results: false,
             spinner_tick: 0,

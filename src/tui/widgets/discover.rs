@@ -15,7 +15,7 @@ use crate::tui::app::{
     DiscoverHitAction, DiscoverHitTarget, DiscoverPreviewState, DiscoverState, ModalState, TuiApp,
     match_query,
 };
-use crate::tui::markdown::{display_width, parse_skill_doc, render_skill_doc_with_metadata};
+use crate::tui::markdown::display_width;
 use crate::tui::theme::Theme;
 use crate::types::{BrowseFeed, InstallScope, SearchProvider, SearchSource};
 
@@ -948,12 +948,20 @@ fn render_preview_pane(
         }
         DiscoverPreviewState::Loaded(preview) => {
             let content_w = usize::from(doc_area.width).saturating_sub(1).max(10);
-            let parsed = parse_skill_doc(&preview.content);
-            let rendered = render_skill_doc_with_metadata(&parsed, theme, content_w);
-            let total = u16::try_from(rendered.lines.len()).unwrap_or(u16::MAX);
+            let lines =
+                discover
+                    .rendered_preview_cache
+                    .get_or_render(&preview.content, theme, content_w);
+            let total = u16::try_from(lines.len()).unwrap_or(u16::MAX);
             let max_scroll = total.saturating_sub(doc_area.height);
             discover.max_preview_scroll = max_scroll;
             discover.preview_scroll = discover.preview_scroll.min(max_scroll);
+
+            let start = usize::from(discover.preview_scroll).min(lines.len());
+            let end = start
+                .saturating_add(usize::from(doc_area.height))
+                .min(lines.len());
+            let visible_lines = lines[start..end].to_vec();
 
             let text_area = Rect::new(
                 doc_area.x,
@@ -963,9 +971,7 @@ fn render_preview_pane(
                     .saturating_sub(u16::from(total > doc_area.height)),
                 doc_area.height,
             );
-            Paragraph::new(rendered.lines)
-                .scroll((discover.preview_scroll, 0))
-                .render(text_area, buf);
+            Paragraph::new(visible_lines).render(text_area, buf);
 
             if total > doc_area.height {
                 render_vertical_scrollbar_buf(
