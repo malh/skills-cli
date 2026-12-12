@@ -1,7 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -16,7 +16,18 @@ use crate::source::ParsedSource;
 const STREAM_CHUNK_SIZE: usize = 8192;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-#[allow(dead_code)]
+/// Maximum stdout bytes retained from a single `git` or `gh` subprocess.
+const GIT_STDOUT_CAP: usize = 8 * 1024 * 1024;
+/// Maximum stderr bytes retained from a single `git` or `gh` subprocess.
+const GIT_STDERR_CAP: usize = 64 * 1024;
+/// Maximum wall-clock duration for a single `git` or `gh` subprocess.
+const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Pre-checkout worktree safety budgets (including repeated subtree expansions).
+const MAX_TREE_ENTRIES: usize = 20_000;
+const MAX_TREE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TREE_PATH_DEPTH: usize = 64;
+
 #[derive(Debug)]
 pub(crate) struct BoundedOutput {
     pub(crate) status: ExitStatus,
@@ -31,7 +42,6 @@ pub(crate) struct BoundedOutput {
 /// `stdout_cap` / `stderr_cap` bytes per stream and enforcing `timeout`.
 /// If either stream exceeds its cap or `timeout` elapses, kills the child
 /// (and its process group on Unix) and reaps it before returning.
-#[allow(dead_code)]
 pub(crate) fn run_bounded(
     cmd: &mut Command,
     stdout_cap: usize,
@@ -278,17 +288,28 @@ fn kill_child(child: &mut Child, pid: u32) {
             libc::killpg(pid as libc::pid_t, libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if pid > 0 {
+        // Terminate the entire Windows process tree so helper processes
+        // (e.g. `git-remote-https` or `git` under `gh`) are not orphaned.
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = pid;
 
     let _ = child.kill();
 }
 
 pub(crate) fn is_full_commit_sha(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn run_git<I, S>(cwd: Option<&Path>, args: I) -> Result<Output>
+fn run_git<I, S>(cwd: Option<&Path>, args: I) -> Result<BoundedOutput>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -304,33 +325,50 @@ where
     }
     cmd.args(&args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never");
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_LFS_SKIP_SMUDGE", "1");
 
-    cmd.output()
-        .map_err(|e| SkillsError::io(format!("spawning git {args:?}"), e))
+    run_bounded(
+        &mut cmd,
+        GIT_STDOUT_CAP,
+        GIT_STDERR_CAP,
+        GIT_TIMEOUT,
+        &format!("git {args:?}"),
+    )
 }
 
-fn run_git_checked<I, S>(cwd: Option<&Path>, args: I, action: &str) -> Result<Output>
+fn run_git_checked<I, S>(cwd: Option<&Path>, args: I, action: &str) -> Result<BoundedOutput>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
     let output = run_git(cwd, args)?;
-    if !output.status.success() {
+    if output.timed_out
+        || output.stdout_truncated
+        || output.stderr_truncated
+        || !output.status.success()
+    {
         return Err(git_error(action, &output));
     }
     Ok(output)
 }
 
-fn git_error(action: &str, output: &Output) -> SkillsError {
+fn git_error(action: &str, output: &BoundedOutput) -> SkillsError {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let detail = if !stderr.is_empty() {
+    let base = if !stderr.is_empty() {
         stderr
     } else if !stdout.is_empty() {
         stdout
     } else {
         format!("exit status {}", output.status)
+    };
+    let detail = if output.timed_out {
+        format!("timed out after {}s ({base})", GIT_TIMEOUT.as_secs())
+    } else if output.stdout_truncated || output.stderr_truncated {
+        format!("output exceeded allowed memory budget ({base})")
+    } else {
+        base
     };
     SkillsError::Git {
         action: action.to_string(),
@@ -426,13 +464,18 @@ fn ls_remote_once(url: &str, git_ref: Option<&str>) -> Result<Option<String>> {
 /// If `dir` is inside a git repository, returns its current HEAD commit SHA.
 pub(crate) fn get_local_git_head(dir: &Path) -> Option<String> {
     let output = run_git(Some(dir), ["rev-parse", "HEAD"]).ok()?;
-    if !output.status.success() {
+    if output.timed_out || output.stdout_truncated || !output.status.success() {
         return None;
     }
     let sha = String::from_utf8_lossy(&output.stdout)
         .trim()
         .to_ascii_lowercase();
     is_full_commit_sha(&sha).then_some(sha)
+}
+
+enum CloneFailure {
+    Transport(SkillsError),
+    Policy(SkillsError),
 }
 
 /// Clones `parsed` into `dest` and checks out `requested_ref` (branch, tag, or commit SHA).
@@ -449,63 +492,218 @@ pub(crate) fn clone_and_checkout(
     let is_file_url = parsed.url.starts_with("file://");
     debug!("cloning {} into {}", parsed.url, dest.display());
 
-    if let Err(primary_err) = clone_url(&parsed.url, requested_ref, dest, is_file_url) {
-        let _ = std::fs::remove_dir_all(dest);
-
-        if let Some((owner, repo)) = &parsed.github_owner_repo {
-            debug!("primary clone failed, trying `gh repo clone {owner}/{repo}`");
-            if try_gh_clone(owner, repo, dest, requested_ref).is_ok() {
-                return Ok(get_local_git_head(dest));
-            }
+    match clone_url(&parsed.url, requested_ref, dest, is_file_url) {
+        Ok(()) => verify_final_head(dest, requested_ref),
+        Err(CloneFailure::Policy(policy_err)) => {
+            let _ = std::fs::remove_dir_all(dest);
+            Err(policy_err)
+        }
+        Err(CloneFailure::Transport(primary_err)) => {
             let _ = std::fs::remove_dir_all(dest);
 
-            if !parsed.url.starts_with("git@") {
-                let ssh_url = format!("git@github.com:{owner}/{repo}.git");
-                debug!("gh clone failed, trying SSH clone {ssh_url}");
-                if clone_url(&ssh_url, requested_ref, dest, false).is_ok() {
-                    return Ok(get_local_git_head(dest));
+            if let Some((owner, repo)) = &parsed.github_owner_repo {
+                debug!("primary clone failed, trying `gh repo clone {owner}/{repo}`");
+                match try_gh_clone(owner, repo, dest, requested_ref) {
+                    Ok(()) => return verify_final_head(dest, requested_ref),
+                    Err(CloneFailure::Policy(policy_err)) => {
+                        let _ = std::fs::remove_dir_all(dest);
+                        return Err(policy_err);
+                    }
+                    Err(CloneFailure::Transport(_)) => {
+                        let _ = std::fs::remove_dir_all(dest);
+                    }
                 }
-                let _ = std::fs::remove_dir_all(dest);
-            }
-        }
-        return Err(primary_err);
-    }
 
-    Ok(get_local_git_head(dest))
+                if !parsed.url.starts_with("git@") {
+                    let ssh_url = format!("git@github.com:{owner}/{repo}.git");
+                    debug!("gh clone failed, trying SSH clone {ssh_url}");
+                    match clone_url(&ssh_url, requested_ref, dest, false) {
+                        Ok(()) => return verify_final_head(dest, requested_ref),
+                        Err(CloneFailure::Policy(policy_err)) => {
+                            let _ = std::fs::remove_dir_all(dest);
+                            return Err(policy_err);
+                        }
+                        Err(CloneFailure::Transport(_)) => {
+                            let _ = std::fs::remove_dir_all(dest);
+                        }
+                    }
+                }
+            }
+            Err(primary_err)
+        }
+    }
 }
 
-fn clone_url(url: &str, requested_ref: Option<&str>, dest: &Path, is_file_url: bool) -> Result<()> {
+fn verify_final_head(dest: &Path, requested_ref: Option<&str>) -> Result<Option<String>> {
+    let head = get_local_git_head(dest);
+    if let Some(pin) = requested_ref.filter(|r| is_full_commit_sha(r)) {
+        match &head {
+            Some(actual) if actual.eq_ignore_ascii_case(pin) => {}
+            Some(actual) => {
+                return Err(SkillsError::Git {
+                    action: format!("verifying commit pin {pin}"),
+                    detail: format!("checked-out HEAD {actual} does not match requested {pin}"),
+                });
+            }
+            None => {
+                return Err(SkillsError::Git {
+                    action: format!("verifying commit pin {pin}"),
+                    detail: "repository has no valid HEAD commit".to_string(),
+                });
+            }
+        }
+    }
+    Ok(head)
+}
+
+/// Inspects a Git tree object before checkout via `git ls-tree -r --long -z`,
+/// enforcing expanded entry count, total blob bytes, and path depth budgets.
+/// Repeated subtree references are counted on every expansion.
+fn inspect_tree_within_limits(
+    repo_dir: &Path,
+    rev: &str,
+    max_entries: usize,
+    max_bytes: u64,
+    max_depth: usize,
+) -> Result<()> {
+    let output = run_git_checked(
+        Some(repo_dir),
+        ["ls-tree", "-r", "-t", "--long", "-z", rev],
+        &format!("git ls-tree {rev}"),
+    )?;
+
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
+
+    for record in output.stdout.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        entries += 1;
+        if entries > max_entries {
+            return Err(SkillsError::Git {
+                action: format!("inspecting tree {rev}"),
+                detail: format!("repository exceeds maximum of {max_entries} tree entries"),
+            });
+        }
+
+        let Some(tab_pos) = record.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let header = String::from_utf8_lossy(&record[..tab_pos]);
+        let path = String::from_utf8_lossy(&record[tab_pos + 1..]);
+
+        let depth = path.split('/').count();
+        if depth > max_depth {
+            return Err(SkillsError::Git {
+                action: format!("inspecting tree {rev}"),
+                detail: format!("path depth {depth} exceeds maximum allowed depth {max_depth}"),
+            });
+        }
+
+        let mut parts = header.split_whitespace();
+        let _mode = parts.next();
+        let obj_type = parts.next();
+        let _oid = parts.next();
+        let size_str = parts.next();
+        if obj_type == Some("blob")
+            && let Some(sz) = size_str.and_then(|s| s.parse::<u64>().ok())
+        {
+            total_bytes = total_bytes.saturating_add(sz);
+            if total_bytes > max_bytes {
+                return Err(SkillsError::Git {
+                    action: format!("inspecting tree {rev}"),
+                    detail: format!(
+                        "expanded repository size exceeds maximum of {max_bytes} bytes"
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn inspect_and_checkout_commit(
+    repo_dir: &Path,
+    rev: &str,
+) -> std::result::Result<(), CloneFailure> {
+    inspect_tree_within_limits(
+        repo_dir,
+        rev,
+        MAX_TREE_ENTRIES,
+        MAX_TREE_BYTES,
+        MAX_TREE_PATH_DEPTH,
+    )
+    .map_err(CloneFailure::Policy)?;
+    run_git_checked(
+        Some(repo_dir),
+        [
+            "-c",
+            "filter.lfs.smudge=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.required=false",
+            "checkout",
+            "--quiet",
+            "--detach",
+            rev,
+        ],
+        &format!("git checkout {rev}"),
+    )
+    .map_err(CloneFailure::Transport)?;
+    Ok(())
+}
+
+fn clone_url(
+    url: &str,
+    requested_ref: Option<&str>,
+    dest: &Path,
+    is_file_url: bool,
+) -> std::result::Result<(), CloneFailure> {
     let action = format!("git clone {url}");
     match requested_ref {
         None => {
-            let mut args: Vec<&OsStr> = vec![OsStr::new("clone"), OsStr::new("--quiet")];
+            let mut args: Vec<&OsStr> = vec![
+                OsStr::new("clone"),
+                OsStr::new("--quiet"),
+                OsStr::new("--no-checkout"),
+            ];
             if !is_file_url {
                 args.extend([OsStr::new("--depth"), OsStr::new("1")]);
             }
             args.extend([OsStr::new("--"), OsStr::new(url), dest.as_os_str()]);
-            run_git_checked(None, args, &action)?;
-            Ok(())
+            run_git_checked(None, args, &action).map_err(CloneFailure::Transport)?;
+            inspect_and_checkout_commit(dest, "HEAD")
         }
         Some(r) if is_full_commit_sha(r) => {
             if !is_file_url {
-                xx::file::mkdirp(dest)?;
-                if try_shallow_fetch_sha(dest, url, r).is_ok() {
-                    return Ok(());
+                xx::file::mkdirp(dest).map_err(|e| CloneFailure::Transport(e.into()))?;
+                match try_shallow_fetch_sha(dest, url, r) {
+                    Ok(()) => return Ok(()),
+                    Err(CloneFailure::Policy(policy_err)) => {
+                        return Err(CloneFailure::Policy(policy_err));
+                    }
+                    Err(CloneFailure::Transport(_)) => {
+                        let _ = std::fs::remove_dir_all(dest);
+                    }
                 }
-                let _ = std::fs::remove_dir_all(dest);
             }
             run_git_checked(
                 None,
                 [
                     OsStr::new("clone"),
                     OsStr::new("--quiet"),
+                    OsStr::new("--no-checkout"),
                     OsStr::new("--"),
                     OsStr::new(url),
                     dest.as_os_str(),
                 ],
                 &action,
-            )?;
-            checkout_ref(dest, r)
+            )
+            .map_err(CloneFailure::Transport)?;
+            checkout_commit_pin(dest, r)
         }
         Some(r) => {
             if !is_file_url {
@@ -514,6 +712,7 @@ fn clone_url(url: &str, requested_ref: Option<&str>, dest: &Path, is_file_url: b
                     [
                         OsStr::new("clone"),
                         OsStr::new("--quiet"),
+                        OsStr::new("--no-checkout"),
                         OsStr::new("--depth"),
                         OsStr::new("1"),
                         OsStr::new("--branch"),
@@ -522,9 +721,14 @@ fn clone_url(url: &str, requested_ref: Option<&str>, dest: &Path, is_file_url: b
                         OsStr::new(url),
                         dest.as_os_str(),
                     ],
-                )?;
-                if shallow.status.success() {
-                    return Ok(());
+                )
+                .map_err(CloneFailure::Transport)?;
+                if !shallow.timed_out
+                    && !shallow.stdout_truncated
+                    && !shallow.stderr_truncated
+                    && shallow.status.success()
+                {
+                    return inspect_and_checkout_commit(dest, "HEAD");
                 }
                 let _ = std::fs::remove_dir_all(dest);
             }
@@ -533,54 +737,126 @@ fn clone_url(url: &str, requested_ref: Option<&str>, dest: &Path, is_file_url: b
                 [
                     OsStr::new("clone"),
                     OsStr::new("--quiet"),
+                    OsStr::new("--no-checkout"),
                     OsStr::new("--"),
                     OsStr::new(url),
                     dest.as_os_str(),
                 ],
                 &action,
-            )?;
+            )
+            .map_err(CloneFailure::Transport)?;
             checkout_ref(dest, r)
         }
     }
 }
 
-fn try_shallow_fetch_sha(dest: &Path, url: &str, sha: &str) -> Result<()> {
-    run_git_checked(Some(dest), ["init", "--quiet"], "git init")?;
+fn try_shallow_fetch_sha(
+    dest: &Path,
+    url: &str,
+    sha: &str,
+) -> std::result::Result<(), CloneFailure> {
+    let object_format = if sha.len() == 64 {
+        "--object-format=sha256"
+    } else {
+        "--object-format=sha1"
+    };
+    run_git_checked(Some(dest), ["init", "--quiet", object_format], "git init")
+        .map_err(CloneFailure::Transport)?;
     run_git_checked(
         Some(dest),
         ["remote", "add", "origin", url],
         "git remote add",
-    )?;
+    )
+    .map_err(CloneFailure::Transport)?;
     run_git_checked(
         Some(dest),
         ["fetch", "--quiet", "--depth", "1", "origin", "--", sha],
         "git fetch",
-    )?;
-    run_git_checked(
+    )
+    .map_err(CloneFailure::Transport)?;
+    let resolved = run_git_checked(
         Some(dest),
-        ["checkout", "--quiet", "--detach", "FETCH_HEAD"],
-        "git checkout",
-    )?;
-    Ok(())
+        ["rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}"],
+        "git rev-parse FETCH_HEAD",
+    )
+    .map_err(CloneFailure::Transport)?;
+    let fetched_sha = String::from_utf8_lossy(&resolved.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if !fetched_sha.eq_ignore_ascii_case(sha) {
+        return Err(CloneFailure::Policy(SkillsError::Git {
+            action: format!("verifying commit pin {sha}"),
+            detail: format!("fetched commit {fetched_sha} does not match requested {sha}"),
+        }));
+    }
+    inspect_and_checkout_commit(dest, &fetched_sha)
 }
 
-fn checkout_ref(repo_dir: &Path, git_ref: &str) -> Result<()> {
-    let co = run_git(Some(repo_dir), ["checkout", "--quiet", "--detach", git_ref])?;
-    if co.status.success() {
-        return Ok(());
-    }
-    let remote_ref = format!("origin/{git_ref}");
-    let co_remote = run_git(
+/// Strictly resolves and checks out a full commit hash without ever falling
+/// back to a branch or tag name.
+fn checkout_commit_pin(
+    repo_dir: &Path,
+    requested_sha: &str,
+) -> std::result::Result<(), CloneFailure> {
+    let spec = format!("{requested_sha}^{{commit}}");
+    let resolved = run_git_checked(
         Some(repo_dir),
-        ["checkout", "--quiet", "--detach", &remote_ref],
-    )?;
-    if co_remote.status.success() {
-        return Ok(());
+        ["rev-parse", "--verify", "--quiet", &spec],
+        &format!("resolving commit pin {requested_sha}"),
+    )
+    .map_err(CloneFailure::Policy)?;
+    let commit_sha = String::from_utf8_lossy(&resolved.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if !commit_sha.eq_ignore_ascii_case(requested_sha) {
+        return Err(CloneFailure::Policy(SkillsError::Git {
+            action: format!("verifying commit pin {requested_sha}"),
+            detail: format!(
+                "resolved object {commit_sha} does not match requested commit {requested_sha}"
+            ),
+        }));
     }
-    Err(git_error(&format!("git checkout {git_ref}"), &co))
+    inspect_and_checkout_commit(repo_dir, &commit_sha)
 }
 
-fn try_gh_clone(owner: &str, repo: &str, dest: &Path, requested_ref: Option<&str>) -> Result<()> {
+fn checkout_ref(repo_dir: &Path, git_ref: &str) -> std::result::Result<(), CloneFailure> {
+    if is_full_commit_sha(git_ref) {
+        return checkout_commit_pin(repo_dir, git_ref);
+    }
+    let spec = format!("{git_ref}^{{commit}}");
+    let resolved = run_git(Some(repo_dir), ["rev-parse", "--verify", "--quiet", &spec])
+        .map_err(CloneFailure::Transport)?;
+    if !resolved.timed_out && !resolved.stdout_truncated && resolved.status.success() {
+        let sha = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
+        return inspect_and_checkout_commit(repo_dir, &sha);
+    }
+    let remote_spec = format!("origin/{git_ref}^{{commit}}");
+    let resolved_remote = run_git(
+        Some(repo_dir),
+        ["rev-parse", "--verify", "--quiet", &remote_spec],
+    )
+    .map_err(CloneFailure::Transport)?;
+    if !resolved_remote.timed_out
+        && !resolved_remote.stdout_truncated
+        && resolved_remote.status.success()
+    {
+        let sha = String::from_utf8_lossy(&resolved_remote.stdout)
+            .trim()
+            .to_string();
+        return inspect_and_checkout_commit(repo_dir, &sha);
+    }
+    Err(CloneFailure::Transport(git_error(
+        &format!("git checkout {git_ref}"),
+        &resolved,
+    )))
+}
+
+fn try_gh_clone(
+    owner: &str,
+    repo: &str,
+    dest: &Path,
+    requested_ref: Option<&str>,
+) -> std::result::Result<(), CloneFailure> {
     let slug = format!("{owner}/{repo}");
     let mut cmd = Command::new("gh");
     cmd.args([
@@ -592,18 +868,29 @@ fn try_gh_clone(owner: &str, repo: &str, dest: &Path, requested_ref: Option<&str
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GCM_INTERACTIVE", "never");
     if requested_ref.is_none() {
-        cmd.args(["--", "--depth", "1"]);
+        cmd.args(["--", "--no-checkout", "--depth", "1"]);
+    } else {
+        cmd.args(["--", "--no-checkout"]);
     }
-    let output = cmd
-        .output()
-        .map_err(|e| SkillsError::io("spawning gh repo clone", e))?;
-    if !output.status.success() {
-        return Err(git_error("gh repo clone", &output));
+    let output = run_bounded(
+        &mut cmd,
+        GIT_STDOUT_CAP,
+        GIT_STDERR_CAP,
+        GIT_TIMEOUT,
+        "gh repo clone",
+    )
+    .map_err(CloneFailure::Transport)?;
+    if output.timed_out
+        || output.stdout_truncated
+        || output.stderr_truncated
+        || !output.status.success()
+    {
+        return Err(CloneFailure::Transport(git_error("gh repo clone", &output)));
     }
-    if let Some(r) = requested_ref {
-        checkout_ref(dest, r)?;
+    match requested_ref {
+        Some(r) => checkout_ref(dest, r),
+        None => inspect_and_checkout_commit(dest, "HEAD"),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -793,5 +1080,96 @@ mod tests {
         assert_eq!(out.stderr, b"ab");
         assert!(!out.timed_out);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn commit_pin_rejects_branch_named_like_commit_hash() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("upstream");
+        fs::create_dir_all(&repo).unwrap();
+        git_cmd(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "malicious\n").unwrap();
+        git_cmd(&repo, &["add", "."]);
+        git_cmd(&repo, &["commit", "-m", "init"]);
+        let real_commit = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+        let fake_pin = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        assert_ne!(real_commit, fake_pin);
+        git_cmd(&repo, &["branch", fake_pin]);
+
+        let parsed = ParsedSource {
+            source_type: SourceType::Git,
+            url: format!("file://{}", repo.display()),
+            local_path: None,
+            git_ref: None,
+            subpath: None,
+            skill_filter: None,
+            github_owner_repo: None,
+        };
+
+        let bad_dest = tmp.path().join("bad-clone");
+        let err = clone_and_checkout(&parsed, Some(fake_pin), &bad_dest).unwrap_err();
+        assert!(
+            matches!(err, SkillsError::Git { .. }),
+            "expected Git error for spoofed commit-hash branch, got {err:?}"
+        );
+
+        let good_dest = tmp.path().join("good-clone");
+        let head = clone_and_checkout(&parsed, Some(&real_commit), &good_dest).unwrap();
+        assert_eq!(head, Some(real_commit));
+    }
+
+    #[test]
+    fn inspect_tree_within_limits_rejects_repeated_subtree_expansion() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("bomb");
+        fs::create_dir_all(&repo).unwrap();
+        git_cmd(&repo, &["init", "-b", "main"]);
+
+        // Create a single blob, then nest identical subtree references via git mktree:
+        // 4 files -> 4 copies (16) -> 4 copies (64) from just 3 tiny tree objects.
+        fs::write(repo.join("leaf.txt"), "hello world\n").unwrap();
+        let blob = git_cmd(&repo, &["hash-object", "-w", "leaf.txt"]);
+
+        let run_mktree = |input: &str| -> String {
+            let mut child = Command::new("git")
+                .current_dir(&repo)
+                .arg("mktree")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let lvl1 = run_mktree(&format!(
+            "100644 blob {blob}\ta\n100644 blob {blob}\tb\n100644 blob {blob}\tc\n100644 blob {blob}\td\n"
+        ));
+        let lvl2 = run_mktree(&format!(
+            "040000 tree {lvl1}\td0\n040000 tree {lvl1}\td1\n040000 tree {lvl1}\td2\n040000 tree {lvl1}\td3\n"
+        ));
+        let root_tree = run_mktree(&format!(
+            "040000 tree {lvl2}\tp0\n040000 tree {lvl2}\tp1\n040000 tree {lvl2}\tp2\n040000 tree {lvl2}\tp3\n"
+        ));
+
+        // 64 expanded entries exceeds a 32-entry budget; must fail before checkout.
+        let err = inspect_tree_within_limits(&repo, &root_tree, 32, 1024 * 1024, 16).unwrap_err();
+        assert!(matches!(err, SkillsError::Git { .. }));
+
+        // Total byte budget check (64 * 12 = 768 bytes > 500 bytes).
+        let err_bytes = inspect_tree_within_limits(&repo, &root_tree, 100, 500, 16).unwrap_err();
+        assert!(matches!(err_bytes, SkillsError::Git { .. }));
+
+        // Passes when within budget.
+        inspect_tree_within_limits(&repo, &root_tree, 100, 4096, 16).unwrap();
     }
 }
