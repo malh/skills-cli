@@ -153,6 +153,12 @@ If you have `mise` and `usage` installed, regenerate the Usage spec, completions
 mise run render
 ```
 
+### Releases
+
+Configure `RELEASE_PLZ_TOKEN` with repository Contents and Pull requests write access so release PR updates trigger CI. Without it, release PR creation is skipped. Tags drive versioning; crates.io publishing is optional and uses `CARGO_REGISTRY_TOKEN`.
+
+Squash-merge release PRs so the tag points to the validated `main` revision. Dispatched releases wait for CI and Security to pass on that exact commit. If release-plz created a tag but no Release run started, use `gh workflow run release.yml --ref vX.Y.Z` to dispatch at that tag. If a run already started, check which destinations published and retry failed jobs rather than moving the tag.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
