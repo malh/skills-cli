@@ -5,6 +5,7 @@ use strum::{AsRefStr, Display, VariantArray};
 use usage_rs::ValueEnum;
 
 use crate::error::{Result, SkillsError};
+use crate::fsutil::{reject_symlink, resolve_trusted_root, write_file_atomic};
 use crate::types::{DEFAULT_LINK_DIR, DEFAULT_STORE_DIR, LOCK_FILE, MANIFEST_FILE};
 
 const BEGIN_MARKER: &str = "# >>> skills >>>";
@@ -118,11 +119,13 @@ pub fn upsert_mise_toml(
     cwd: &Path,
     options: &RenderMiseConfigOptions<'_>,
 ) -> Result<MiseUpsertResult> {
-    let mise_path = cwd.join("mise.toml");
+    let trusted_cwd = resolve_trusted_root(cwd)?;
+    let mise_path = trusted_cwd.join("mise.toml");
+    reject_symlink(&mise_path)?;
     let snippet = render_mise_snippet(options);
 
     if !mise_path.exists() {
-        xx::file::write(&mise_path, &snippet)?;
+        write_file_atomic(&mise_path, snippet.as_bytes())?;
         return Ok(MiseUpsertResult {
             path: mise_path,
             status: MiseUpsertStatus::Created,
@@ -176,7 +179,7 @@ pub fn upsert_mise_toml(
             source,
         })?;
 
-    xx::file::write(&mise_path, merged)?;
+    write_file_atomic(&mise_path, merged.as_bytes())?;
     Ok(MiseUpsertResult {
         path: mise_path,
         status,
@@ -230,5 +233,30 @@ mod tests {
         assert!(snippet.contains(".custom-store/<reponame>/<skill>"));
         assert!(snippet.contains("dir = \".custom/links\""));
         assert!(snippet.contains("Re-sync relative symlinks in .custom/links"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upsert_mise_toml_rejects_existing_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let project = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let fake_zshrc = outside.path().join(".zshrc");
+
+        // Dangling symlink pointing to a non-existent outside shell rc file
+        let mise_link = project.path().join("mise.toml");
+        symlink(&fake_zshrc, &mise_link).unwrap();
+        let err =
+            upsert_mise_toml(project.path(), &RenderMiseConfigOptions::default()).unwrap_err();
+        assert!(matches!(err, SkillsError::UnsafeSymlink { .. }));
+        assert!(!fake_zshrc.exists());
+
+        // Existing symlink pointing to an existing outside file
+        fs::write(&fake_zshrc, "# user rc\n").unwrap();
+        let err2 =
+            upsert_mise_toml(project.path(), &RenderMiseConfigOptions::default()).unwrap_err();
+        assert!(matches!(err2, SkillsError::UnsafeSymlink { .. }));
+        assert_eq!(fs::read_to_string(&fake_zshrc).unwrap(), "# user rc\n");
     }
 }
