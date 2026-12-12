@@ -20,8 +20,8 @@ _skills_cli() {
   cat >| "$spec_file" <<'__USAGE_EOF__'
 name skills-cli
 bin skills-cli
-version "0.1.0"
-about "Declarative agent skill installer (.agent/<reponame>/<skill> -> .agents/skills) integrated with mise"
+version "0.2.0"
+about "Declarative agent skill installer (.agents/store/<reponame>/<skill> -> .agents/skills) with interactive TUI and optional mise integration"
 long_about #"""
 Declarative agent skill installer integrated with mise.
 

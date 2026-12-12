@@ -10,8 +10,8 @@ end
 
 set _usage_spec_skills_cli 'name skills-cli
 bin skills-cli
-version "0.1.0"
-about "Declarative agent skill installer (.agent/<reponame>/<skill> -> .agents/skills) integrated with mise"
+version "0.2.0"
+about "Declarative agent skill installer (.agents/store/<reponame>/<skill> -> .agents/skills) with interactive TUI and optional mise integration"
 long_about #"""
 Declarative agent skill installer integrated with mise.
 
