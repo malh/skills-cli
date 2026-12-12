@@ -1,0 +1,4 @@
+[package-manager]
+requires = ["skills"]
+supports_version_pins = true
+os = ["macos", "linux", "windows"]

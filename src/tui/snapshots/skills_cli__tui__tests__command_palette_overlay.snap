@@ -1,0 +1,32 @@
+---
+source: src/tui/tests.rs
+expression: trimmed(palette_buf)
+---
+ ◆ skills │  ▸ 1 Installed   2 Discover │ Repo ▾   Sync ▾   View ▾   Help ▾                                    F10 Menu
+  Project   Global  │  [OUT OF SYNC]  ▰▰▰  2 repos · 3 skills · ↑1 update · 1 issue(s) ·  ○ offline   ⌂ /workspace/demo
+╭ ▸ Repositories (2) ─  All  Issues Updates ╮╭ ▾ Skill: ast-search (alpha-tools) ────────────  ● ok   m fold   M hide  ╮
+│  ▾ alpha-tools @main       a1b2c3d [UPD↑] ││ Store    : .agent/alpha-tools/ast-search  ⎘   ✎                         │
+│   ├─ ▾ ● ast-search (5)                ok ││ Symlink  : .agents/skills/ast-search  ⎘                                 │
+│   │  ├─ ◆ SKILL.md   ╭ ◆ Command Palette ─────────────────────────────────────────────────────╮                      │
+│▎  │  ├─ ◇ assets/temp│  ▸ update                                                         (5)  │n                     │
+│   │  ├─ ◈ hk.pkl     │ ────────────────────────────────────────────────────────────────────── │rowse)                │
+│   │  ├─ ◆ references/│ ▎ Update selected repository                                        u  │──────────────────────╯
+│   │  └─ ◇ scripts/ver│   Update all configured repositories                                A  │─  ◀   ▶   All Files  ╮
+│   └─ ▸ Δ hk-lint     │   Force-update selected repository                                  U  │──────────── ⎘ Copy ─ │
+│                      │   Cycle view filter (All / Issues / Updates)                        f  │                      │
+│  ▾ beta-pack         │   Jump to document heading (Outline)                                t  │                      │
+│   └─ ▸ ● deploy-helpe│                                                                        │                      │
+│                      │                                                                        │                      │
+│                      │                                                                        │                      │
+│                      │                                                                        │                      │
+│                      │                                                                        │                      │
+│                      │                                                                        │───────────────────── │
+│                      │                                                                        │                      │
+│                      │                                                                        │                      │
+│                      │                                                                        │                      │
+│                      ╰─────────────── ↑↓ select · Enter/Click run · Esc close ────────────────╯                      │
+│                                           ││                                                                         │
+│                                           ││                                                                         │
+╰───────────────────── Z files · </> resize ╯╰─────────────────────────────────────────────────────────── o fullscreen ╯
+ ● Ready (offline) — attention needed   [e: issues]
+  p  Files   o  Read   v  Edit   y  Copy   u  Update   d  Remove   /  Search   :  Cmds   ?  Help   q  Quit

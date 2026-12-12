@@ -1,0 +1,38 @@
+---
+source: src/tui/tests.rs
+expression: trimmed(preview_term.backend().buffer())
+---
+ ◆ skills │  ▸ 1 Installed   2 Discover │ Repo ▾   Sync ▾   View ▾   Help ▾                                                        F10 Menu
+  Project   Global  │  [OUT OF SYNC]  ▰▰▰  2 repos · 3 skills · ↑1 update · 1 issue(s) ·  ○ offline                       ⌂ /workspace/demo
+╭ ▸ Repositories (2) ────────  All  Issues Updates ╮╭ ▾ Skill: ast-search (alpha-tools) ─────────────────────────  ● ok   m fold   M hide  ╮
+│  ▾ alpha-tools @main              a1b2c3d [UPD↑] ││ Store    : .agent/alpha-tools/ast-search  ⎘   ✎                                      │
+│   ├─ ▾ ● ast-search (5)                       ok ││ Symlink  : .agents/skills/ast-search  ⎘                                              │
+│   │  ├─ ◆ SKILL.md                          1.8K ││ Upstream : https://github.com/jdx/alpha-tools⬈  ⎘                                    │
+│▎  │  ├─ ◇ assets/templates/main.rs          126B ││ Integrity: ✓ sha256 deadbeef1234…  ·  a1b2c3d @main                                  │
+│   │  ├─ ◈ hk.pkl                             45B ││ Package  : 5 file(s)   ◆ SKILL.md   ◇ assets/templates/main.rs   +3 more             │
+│   │  ├─ ◆ references/architecture.md         87B │╰─────────────────────────────────────────⋯─⋯─⋯────────────────────────────────────────╯
+│   │  └─ ◇ scripts/verify.sh                  50B │╭ ◇ assets/templates/main.rs [2/5] ───────────────────────────────  ◀   ▶   All Files  ╮
+│   └─ ▸ Δ hk-lint                      [modified] ││ ╭─ assets/templates/main.rs (rs) ────────────────────────────────────────── ⎘ Copy ─ │
+│                                                  ││  1 │ // Entry template                                                               │
+│  ▾ beta-pack                      9988776 [ OK ] ││  2 │ use std::path::Path;                                                            │
+│   └─ ▸ ● deploy-helper                        ok ││  3 │                                                                                 │
+│                                                  ││  4 │ fn main() {                                                                     │
+│                                                  ││  5 │     let root = Path::new(".agent");                                             │
+│                                                  ⋮│  6 │     println!("{}", root.display());                                             │
+│                                                  ⋮│  7 │ }                                                                               │
+│                                                  ⋮│ ╰─────────────────────────────────────────────────────────────────────────────────── │
+│                                                  ││                                                                                      │
+│                                                  ││                                                                                      │
+│                                                  ││                                                                                      │
+│                                                  ││                                                                                      │
+│                                                  ││                                                                                      │
+│                                                  ││                                                                                      │
+│                                                  ││                                                                                      │
+│                                                  ││                                                                                      │
+│                                                  ││                                                                                      │
+│                                                  ││                                                                                      │
+│                                                  ││                                                                                      │
+│                                                  ││                                                                                      │
+╰──────────────────────────── Z files · </> resize ╯╰──────────────────────────────────────────────────────────────────────── o fullscreen ╯
+ ● Ready (offline) — attention needed   [e: issues]
+  p  Files   o  Read   v  Edit   y  Copy   u  Update   d  Remove   /  Search   :  Cmds   ?  Help   q  Quit

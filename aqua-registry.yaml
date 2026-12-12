@@ -1,0 +1,22 @@
+packages:
+  - type: github_release
+    repo_owner: malh
+    repo_name: skills-cli
+    description: Declarative agent skill manager with lockfile pinning and interactive TUI
+    asset: skills-cli-{{.Version}}-{{.Arch}}-{{.OS}}.tar.gz
+    format: tar.gz
+    files:
+      - name: skills-cli
+        src: skills-cli-{{.Version}}-{{.Arch}}-{{.OS}}/skills-cli
+    replacements:
+      amd64: x86_64
+      arm64: aarch64
+      darwin: apple-darwin
+      linux: unknown-linux-gnu
+    supported_envs:
+      - darwin
+      - linux
+    checksum:
+      type: github_release
+      asset: SHA256SUMS
+      algorithm: sha256

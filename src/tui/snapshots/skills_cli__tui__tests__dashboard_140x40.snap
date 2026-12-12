@@ -1,0 +1,44 @@
+---
+source: src/tui/tests.rs
+expression: trimmed(wide.backend().buffer())
+---
+ ◆ skills │  ▸ 1 Installed   2 Discover │ Repo ▾   Sync ▾   View ▾   Help ▾                                                        F10 Menu
+  Project   Global  │  [OUT OF SYNC]  ▰▰▰  2 repos · 3 skills · ↑1 update · 1 issue(s) ·  ○ offline                       ⌂ /workspace/demo
+╭ ▸ Repositories (2) ────────  All  Issues Updates ╮╭ ▾ Skill: ast-search (alpha-tools) ─────────────────────────  ● ok   m fold   M hide  ╮
+│  ▾ alpha-tools @main              a1b2c3d [UPD↑] ││ Store    : .agent/alpha-tools/ast-search  ⎘   ✎                                      │
+│▎  ├─ ▸ ● ast-search                           ok ││ Symlink  : .agents/skills/ast-search  ⎘                                              │
+│   └─ ▸ Δ hk-lint                      [modified] ││ Upstream : https://github.com/jdx/alpha-tools⬈  ⎘                                    │
+│                                                  ││ Integrity: ✓ sha256 deadbeef1234…  ·  a1b2c3d @main                                  │
+│  ▾ beta-pack                      9988776 [ OK ] ││ Package  : 1 file(s)  ◆ SKILL.md                                                     │
+│   └─ ▸ ● deploy-helper                        ok │╰─────────────────────────────────────────⋯─⋯─⋯────────────────────────────────────────╯
+│                                                  │╭ ◆ SKILL.md · § AST Search Guide ────────────────────────────────────────  § Outline  ╮
+│                                                  ││ ╭─ ◆ ast-search  version: 1.2.0 ──────────────────────────────────────────────────── ┃
+│                                                  ││ ┃ Structural code search and rewrite workflow powered by tree-sitter patterns.       ┃
+│                                                  ││ ┃ tags [#rust] [#ast] [#cli]                                                         ┃
+│                                                  ││ ╰─────────────────────────────────────────────────────────────────────────────────── ┃
+│                                                  ││                                                                                      ┃
+│                                                  ││ ▌ AST Search Guide                                                                   ┃
+│                                                  ││                                                                                      │
+│                                                  ││ Use ast-grep with structural patterns for fast code queries.                         │
+│                                                  ││                                                                                      │
+│                                                  ⋮│ ▪ Quick Rules                                                                        │
+│                                                  ⋮│                                                                                      │
+│                                                  ⋮│ ☑ Prefer AST matching over regex                                                     │
+│                                                  ││ ☐ Run mise run ci before shipping                                                    │
+│                                                  ││   ◦ Nested sub-item detail                                                           │
+│                                                  ││                                                                                      │
+│                                                  ││ ╭─ rust ─────────────────────────────────────────────────────────────────── ⎘ Copy ─ │
+│                                                  ││  1 │ fn main() {                                                                     │
+│                                                  ││  2 │     let ok = true;                                                              │
+│                                                  ││  3 │ }                                                                               │
+│                                                  ││ ╰─────────────────────────────────────────────────────────────────────────────────── │
+│                                                  ││                                                                                      │
+│                                                  ││ ╭────────┬─────────────────╮                                                         │
+│                                                  ││ │ Flag   │ Purpose         │                                                         │
+│                                                  ││ ├────────┼─────────────────┤                                                         │
+│                                                  ││ │ --lang │ Target language │                                                         │
+│                                                  ││ ╰────────┴─────────────────╯                                                         │
+│                                                  ││                                                                                      │
+╰──────────────────────────── Z files · </> resize ╯╰────────────────────────────────────────────── ▰▱▱▱▱ 1/118 · t outline · o fullscreen ╯
+ ● Ready (offline) — attention needed   [e: issues]
+  o  Read   v  Edit   y  Copy   O  URL   u  Update   d  Remove   /  Search   :  Cmds   ?  Help   q  Quit

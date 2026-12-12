@@ -1,0 +1,64 @@
+[env]
+_.path = ["{{config_root}}/target/debug"]
+
+[tools]
+hk = "latest"
+pkl = "latest"
+stylua = "latest"
+taplo = "latest"
+usage = "latest"
+
+[tasks.build]
+description = "Build debug skills binary"
+run = "cargo build"
+
+[tasks."build:release"]
+description = "Build release skills binary"
+run = "cargo build --release"
+
+[tasks.test]
+description = "Run unit, CLI spec, and integration tests"
+run = "cargo test"
+
+[tasks.clippy]
+description = "Lint Rust crate with clippy (-D warnings)"
+run = "cargo clippy --all-targets -- -D warnings"
+
+[tasks.lint]
+description = "Run hk checks and clippy"
+run = "hk check --all --slow"
+
+[tasks.lint-fix]
+description = "Auto-fix formatting and lint issues"
+run = "hk fix --all --slow"
+
+[tasks."render:usage"]
+description = "Regenerate and lint skills.usage.kdl from the compiled Rust CLI"
+depends = ["build"]
+run = [
+  "./target/debug/skills-cli usage > skills.usage.kdl",
+  "usage lint skills.usage.kdl",
+]
+
+[tasks."render:completions"]
+description = "Regenerate shell completion scripts from skills.usage.kdl"
+depends = ["render:usage"]
+run = """
+mkdir -p completions
+usage generate completion bash skills-cli --file skills.usage.kdl > completions/skills-cli.bash
+usage generate completion zsh skills-cli --file skills.usage.kdl > completions/_skills-cli
+usage generate completion fish skills-cli --file skills.usage.kdl > completions/skills-cli.fish
+"""
+
+[tasks."render:docs"]
+description = "Regenerate markdown CLI docs from skills.usage.kdl"
+depends = ["render:usage"]
+run = "usage generate markdown --file skills.usage.kdl --multi --out-dir docs"
+
+[tasks.render]
+description = "Regenerate and lint Usage spec, shell completions, and markdown docs"
+depends = ["render:usage", "render:completions", "render:docs"]
+
+[tasks.ci]
+description = "Run full CI check (build, test, lint)"
+depends = ["build", "test", "lint"]

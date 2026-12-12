@@ -1,0 +1,28 @@
+---
+source: src/tui/tests.rs
+expression: trimmed(narrow.backend().buffer())
+---
+ ◆ skills │  ▸ 1 Installed   2 Discover │ Repo ▾   Sync ▾   View ▾   Help ▾
+  Project   Global  │  [OUT OF SYNC]  ▰▰▰  2 repos · 3 skills · ↑1 update · 1 is
+╭ ▸ Repositories (2) ────────────────────────────────────  All  Issues Updates ╮
+│  ▾ alpha-tools @main                                          a1b2c3d [UPD↑] │
+│▎  ├─ ▸ ● ast-search                                                       ok │
+│   └─ ▸ Δ hk-lint                                                  [modified] │
+│                                                                              │
+│  ▾ beta-pack                                                  9988776 [ OK ] │
+│   └─ ▸ ● deploy-helper                                                    ok │
+│                                                                              │
+╰─────────────────────────────────────⋯─⋯─⋯────────────────────────────────────╯
+╭ ▾ Skill: ast-search (alpha-tools) ─────────────────  ● ok   m fold   M hide  ╮
+│ Store .agent/alpha-tools/ast-search  ·  Link .agents/skills/ast-search       │
+│ Integrity: ✓ sha256 deadbeef1234…  ·  a1b2c3d @main                          │
+╰─────────────────────────────────────⋯─⋯─⋯────────────────────────────────────╯
+╭ ◆ SKILL.md · § AST Search Guide ────────────────────────────────  § Outline  ╮
+│ ╭─ ◆ ast-search  version: 1.2.0 ──────────────────────────────────────────── ┃
+│ ┃ Structural code search and rewrite workflow powered by tree-sitter         │
+│ ┃ patterns.                                                                  │
+│ ┃ tags [#rust] [#ast] [#cli]                                                 │
+│ ╰─────────────────────────────────────────────────────────────────────────── │
+╰────────────────────────────────────── ▰▱▱▱▱ 1/119 · t outline · o fullscreen ╯
+ ● Ready (offline) — attention needed   [e: issues]
+  o  Read  v  Edit  u  Update  d  Remove  /  Search  :  Cmds  ?  Help  q  Quit
