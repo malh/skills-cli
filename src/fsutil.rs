@@ -1,0 +1,412 @@
+#![allow(dead_code)]
+
+use std::collections::hash_map::RandomState;
+use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+
+use tempfile::TempDir;
+
+use crate::error::{Result, SkillsError};
+
+const TEMP_FILE_ATTEMPTS: usize = 64;
+
+/// Rejects `path` if it exists and is a symbolic link.
+/// Missing paths are allowed and return `Ok(())`.
+pub(crate) fn reject_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(SkillsError::UnsafeSymlink {
+            path: path.to_path_buf(),
+        }),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(SkillsError::io(
+            format!("inspecting {}", path.display()),
+            err,
+        )),
+    }
+}
+
+/// Clears privileged and special Unix permission bits (setuid, setgid, sticky)
+/// while preserving standard rwx owner/group/other bits.
+pub(crate) fn sanitize_mode(mode: u32) -> u32 {
+    mode & 0o777
+}
+
+/// Ensures `root` is an existing real directory (not a symlink) and walks every
+/// relative component in `rel`, rejecting symlinks, non-directories, and traversal
+/// components (`..`, root, or Windows prefixes). Missing directories are created
+/// with owner-only permissions (`0o700` on Unix).
+pub(crate) fn ensure_real_dir_chain(root: &Path, rel: &Path) -> Result<PathBuf> {
+    verify_existing_real_dir(root)?;
+
+    let mut cur = root.to_path_buf();
+    for component in rel.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                cur.push(part);
+                ensure_single_real_dir(&cur)?;
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(SkillsError::PathOutsideRoot {
+                    path: rel.to_path_buf(),
+                    root: root.to_path_buf(),
+                });
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn verify_existing_real_dir(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|err| SkillsError::io(format!("inspecting directory {}", dir.display()), err))?;
+    if meta.file_type().is_symlink() {
+        return Err(SkillsError::UnsafeSymlink {
+            path: dir.to_path_buf(),
+        });
+    }
+    if !meta.file_type().is_dir() {
+        return Err(SkillsError::NotADirectory {
+            path: dir.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_single_real_dir(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SkillsError::UnsafeSymlink {
+                    path: dir.to_path_buf(),
+                });
+            }
+            if !meta.file_type().is_dir() {
+                return Err(SkillsError::NotADirectory {
+                    path: dir.to_path_buf(),
+                });
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => match create_private_dir(dir) {
+            Ok(()) => Ok(()),
+            Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                verify_existing_real_dir(dir)
+            }
+            Err(create_err) => Err(SkillsError::io(
+                format!("creating directory {}", dir.display()),
+                create_err,
+            )),
+        },
+        Err(err) => Err(SkillsError::io(
+            format!("inspecting directory {}", dir.display()),
+            err,
+        )),
+    }
+}
+
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(dir)
+    }
+}
+
+/// Creates a private (`0o700` on Unix) temporary directory inside `parent`.
+/// Rejects `parent` if it is a symlink or not an existing real directory.
+pub(crate) fn private_tempdir_in(parent: &Path) -> Result<TempDir> {
+    verify_existing_real_dir(parent)?;
+
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".skills-tmp-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(parent).map_err(|err| {
+        SkillsError::io(
+            format!("creating private temp directory in {}", parent.display()),
+            err,
+        )
+    })
+}
+
+/// Atomically writes `bytes` to `dest` via an exclusively created temporary file
+/// in the same verified parent directory. Refuses to follow symlinks at `dest`
+/// or its parent directory.
+pub(crate) fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => {
+            return Err(SkillsError::InvalidDestinationPath {
+                path: dest.to_path_buf(),
+            });
+        }
+    };
+    verify_existing_real_dir(parent)?;
+
+    let existing_mode = inspect_write_destination(dest)?;
+    let (mut file, tmp_path) = create_exclusive_temp_file(parent)?;
+
+    let write_result = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.flush()?;
+        apply_sanitized_mode(&file, existing_mode)?;
+        Ok(())
+    })();
+
+    drop(file);
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SkillsError::io(
+            format!("writing temporary file for {}", dest.display()),
+            err,
+        ));
+    }
+
+    if let Err(err) = reject_symlink(dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SkillsError::io(
+            format!("renaming temporary file to {}", dest.display()),
+            err,
+        ));
+    }
+
+    Ok(())
+}
+
+fn inspect_write_destination(dest: &Path) -> Result<Option<u32>> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SkillsError::UnsafeSymlink {
+                    path: dest.to_path_buf(),
+                });
+            }
+            if meta.file_type().is_dir() {
+                return Err(SkillsError::io(
+                    format!("writing {}", dest.display()),
+                    io::Error::new(io::ErrorKind::IsADirectory, "destination is a directory"),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                Ok(Some(sanitize_mode(meta.mode())))
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(None)
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(SkillsError::io(
+            format!("inspecting {}", dest.display()),
+            err,
+        )),
+    }
+}
+
+fn create_exclusive_temp_file(parent: &Path) -> Result<(fs::File, PathBuf)> {
+    let pid = std::process::id();
+    for attempt in 0..TEMP_FILE_ATTEMPTS {
+        let nonce = random_u64(attempt as u64);
+        let candidate = parent.join(format!(".skills-tmp-{pid}-{nonce:016x}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((file, candidate)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(SkillsError::io(
+                    format!("creating temporary file in {}", parent.display()),
+                    err,
+                ));
+            }
+        }
+    }
+    Err(SkillsError::io(
+        format!("creating temporary file in {}", parent.display()),
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted temporary filename attempts",
+        ),
+    ))
+}
+
+fn random_u64(salt: u64) -> u64 {
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(salt);
+    hasher.finish()
+}
+
+#[cfg(unix)]
+fn apply_sanitized_mode(file: &fs::File, existing_mode: Option<u32>) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(mode) = existing_mode {
+        file.set_permissions(fs::Permissions::from_mode(sanitize_mode(mode)))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn apply_sanitized_mode(_file: &fs::File, _existing_mode: Option<u32>) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn sanitize_mode_clears_special_bits_and_preserves_rwx() {
+        assert_eq!(sanitize_mode(0o4755), 0o755);
+        assert_eq!(sanitize_mode(0o2755), 0o755);
+        assert_eq!(sanitize_mode(0o1777), 0o777);
+        assert_eq!(sanitize_mode(0o106644), 0o644);
+        assert_eq!(sanitize_mode(0o0600), 0o600);
+    }
+
+    #[test]
+    fn ensure_real_dir_chain_creates_nested_dirs_and_rejects_traversal() {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+
+        let created = ensure_real_dir_chain(&root, Path::new("a/b/c")).unwrap();
+        assert_eq!(created, root.join("a/b/c"));
+        assert!(created.is_dir());
+
+        assert!(matches!(
+            ensure_real_dir_chain(&root, Path::new("a/../escape")),
+            Err(SkillsError::PathOutsideRoot { .. })
+        ));
+        assert!(matches!(
+            ensure_real_dir_chain(&root, Path::new("/etc")),
+            Err(SkillsError::PathOutsideRoot { .. })
+        ));
+
+        let file_path = root.join("not-a-dir");
+        fs::write(&file_path, b"hi").unwrap();
+        assert!(matches!(
+            ensure_real_dir_chain(&root, Path::new("not-a-dir/sub")),
+            Err(SkillsError::NotADirectory { .. })
+        ));
+    }
+
+    #[test]
+    fn write_file_atomic_creates_and_replaces_regular_files() {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let dest = root.join("config.toml");
+
+        write_file_atomic(&dest, b"first").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"first");
+
+        write_file_atomic(&dest, b"second").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"second");
+
+        // No temporary files left behind.
+        let entries: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlink_and_dir_chain_block_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let outside = TempDir::new().unwrap();
+        let outside_dir = fs::canonicalize(outside.path()).unwrap();
+
+        let dir_link = root.join("linked");
+        symlink(&outside_dir, &dir_link).unwrap();
+
+        assert!(matches!(
+            reject_symlink(&dir_link),
+            Err(SkillsError::UnsafeSymlink { .. })
+        ));
+        assert!(reject_symlink(&root.join("missing")).is_ok());
+
+        assert!(matches!(
+            ensure_real_dir_chain(&root, Path::new("linked/sub")),
+            Err(SkillsError::UnsafeSymlink { .. })
+        ));
+        assert!(!outside_dir.join("sub").exists());
+
+        // Created dirs should be owner-only (0o700).
+        let created = ensure_real_dir_chain(&root, Path::new("fresh/child")).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&created).unwrap().mode() & 0o777,
+            0o700
+        );
+
+        // private_tempdir_in should be 0o700 and reject symlinked parent.
+        let ptmp = private_tempdir_in(&root).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(ptmp.path()).unwrap().mode() & 0o777,
+            0o700
+        );
+        assert!(matches!(
+            private_tempdir_in(&dir_link),
+            Err(SkillsError::UnsafeSymlink { .. })
+        ));
+
+        // write_file_atomic rejects symlinked destination (existing or dangling)
+        // and leaves outside target untouched.
+        let outside_file = outside_dir.join("target.txt");
+        fs::write(&outside_file, b"original").unwrap();
+        let file_link = root.join("config.toml");
+        symlink(&outside_file, &file_link).unwrap();
+        assert!(matches!(
+            write_file_atomic(&file_link, b"pwned"),
+            Err(SkillsError::UnsafeSymlink { .. })
+        ));
+        assert_eq!(fs::read(&outside_file).unwrap(), b"original");
+
+        let dangling_link = root.join("dangling.toml");
+        symlink(outside_dir.join("never-created"), &dangling_link).unwrap();
+        assert!(matches!(
+            write_file_atomic(&dangling_link, b"pwned"),
+            Err(SkillsError::UnsafeSymlink { .. })
+        ));
+        assert!(!outside_dir.join("never-created").exists());
+
+        // Preserves sanitized permissions when overwriting an existing regular file.
+        let existing = root.join("existing.toml");
+        fs::write(&existing, b"old").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o640)).unwrap();
+        write_file_atomic(&existing, b"new").unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&existing).unwrap().mode() & 0o777,
+            0o640
+        );
+    }
+}
