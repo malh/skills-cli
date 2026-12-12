@@ -5,6 +5,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, value};
 use url::Url;
 
 use crate::error::{Result, SkillsError};
+use crate::fsutil::{reject_symlink, resolve_trusted_root, write_file_atomic};
 use crate::types::{
     DEFAULT_LINK_DIR, DEFAULT_STORE_DIR, LOCK_FILE, LOCK_VERSION, MANIFEST_FILE, RepoConfig,
     SkillsLock, SkillsManifest,
@@ -416,7 +417,9 @@ fn repo_config_to_table(cfg: &RepoConfig) -> Table {
 /// Writes `skills-cli.toml`, preserving existing comments/layout via `toml_edit`
 /// when updating an existing manifest file.
 pub fn write_manifest(cwd: &Path, manifest: &SkillsManifest) -> Result<()> {
-    let file_path = get_manifest_path(cwd);
+    let trusted_cwd = resolve_trusted_root(cwd)?;
+    let file_path = get_manifest_path(&trusted_cwd);
+    reject_symlink(&file_path)?;
     let normalized = normalized_manifest(manifest);
 
     if file_path.exists() {
@@ -461,7 +464,7 @@ pub fn write_manifest(cwd: &Path, manifest: &SkillsManifest) -> Result<()> {
         if !rendered.ends_with('\n') {
             rendered.push('\n');
         }
-        xx::file::write(&file_path, rendered)?;
+        write_file_atomic(&file_path, rendered.as_bytes())?;
         return Ok(());
     }
 
@@ -472,7 +475,7 @@ pub fn write_manifest(cwd: &Path, manifest: &SkillsManifest) -> Result<()> {
     if !content.ends_with('\n') {
         content.push('\n');
     }
-    xx::file::write(&file_path, content)?;
+    write_file_atomic(&file_path, content.as_bytes())?;
     Ok(())
 }
 
@@ -513,7 +516,8 @@ pub fn read_lock(cwd: &Path) -> Result<Option<SkillsLock>> {
 }
 
 pub fn write_lock(cwd: &Path, lock: &SkillsLock) -> Result<()> {
-    let file_path = get_lock_path(cwd);
+    let trusted_cwd = resolve_trusted_root(cwd)?;
+    let file_path = get_lock_path(&trusted_cwd);
     let body = toml::to_string_pretty(lock)?;
     let mut content = String::with_capacity(LOCK_HEADER.len() + body.len() + 1);
     content.push_str(LOCK_HEADER);
@@ -521,7 +525,7 @@ pub fn write_lock(cwd: &Path, lock: &SkillsLock) -> Result<()> {
     if !content.ends_with('\n') {
         content.push('\n');
     }
-    xx::file::write(&file_path, content)?;
+    write_file_atomic(&file_path, content.as_bytes())?;
     Ok(())
 }
 
@@ -818,5 +822,57 @@ mod tests {
             assert_safe_git_ref("v1.?"),
             Err(SkillsError::InvalidRef { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_manifest_and_lock_reject_existing_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let project = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let outside_file = outside.path().join("target.toml");
+        fs::write(&outside_file, "untouched\n").unwrap();
+
+        let manifest = create_empty_manifest(None, None);
+        let lock = create_empty_lock();
+
+        // Existing symlink for skills-cli.toml
+        let manifest_link = get_manifest_path(project.path());
+        symlink(&outside_file, &manifest_link).unwrap();
+        assert!(matches!(
+            write_manifest(project.path(), &manifest),
+            Err(SkillsError::UnsafeSymlink { .. })
+        ));
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched\n");
+
+        // Dangling symlink for skills-cli.toml
+        fs::remove_file(&manifest_link).unwrap();
+        let dangling_target = outside.path().join("never-created-manifest");
+        symlink(&dangling_target, &manifest_link).unwrap();
+        assert!(matches!(
+            write_manifest(project.path(), &manifest),
+            Err(SkillsError::UnsafeSymlink { .. })
+        ));
+        assert!(!dangling_target.exists());
+
+        // Existing symlink for skills-cli.lock
+        let lock_link = get_lock_path(project.path());
+        symlink(&outside_file, &lock_link).unwrap();
+        assert!(matches!(
+            write_lock(project.path(), &lock),
+            Err(SkillsError::UnsafeSymlink { .. })
+        ));
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched\n");
+
+        // Dangling symlink for skills-cli.lock
+        fs::remove_file(&lock_link).unwrap();
+        let dangling_lock = outside.path().join("never-created-lock");
+        symlink(&dangling_lock, &lock_link).unwrap();
+        assert!(matches!(
+            write_lock(project.path(), &lock),
+            Err(SkillsError::UnsafeSymlink { .. })
+        ));
+        assert!(!dangling_lock.exists());
     }
 }
