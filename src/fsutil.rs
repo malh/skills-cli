@@ -233,7 +233,7 @@ fn create_exclusive_temp_file(parent: &Path) -> Result<(fs::File, PathBuf)> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         match opts.open(&candidate) {
             Ok(file) => return Ok((file, candidate)),

@@ -2,8 +2,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -55,13 +55,16 @@ pub(crate) fn run_bounded(
     let pid = child.id();
 
     let limit_hit = Arc::new(AtomicBool::new(false));
+    let (stdout_tx, stdout_rx) = mpsc::channel();
     let stdout_handle = match child.stdout.take() {
         Some(stream) => {
             let flag = Arc::clone(&limit_hit);
             match thread::Builder::new()
                 .name("skills-stdout".into())
-                .spawn(move || read_bounded_stream(stream, stdout_cap, &flag))
-            {
+                .spawn(move || {
+                    let res = read_bounded_stream(stream, stdout_cap, &flag);
+                    let _ = stdout_tx.send(res);
+                }) {
                 Ok(handle) => Some(handle),
                 Err(e) => {
                     kill_child(&mut child, pid);
@@ -73,20 +76,28 @@ pub(crate) fn run_bounded(
                 }
             }
         }
-        None => None,
+        None => {
+            drop(stdout_tx);
+            None
+        }
     };
+    let (stderr_tx, stderr_rx) = mpsc::channel();
     let stderr_handle = match child.stderr.take() {
         Some(stream) => {
             let flag = Arc::clone(&limit_hit);
             match thread::Builder::new()
                 .name("skills-stderr".into())
-                .spawn(move || read_bounded_stream(stream, stderr_cap, &flag))
-            {
+                .spawn(move || {
+                    let res = read_bounded_stream(stream, stderr_cap, &flag);
+                    let _ = stderr_tx.send(res);
+                }) {
                 Ok(handle) => Some(handle),
                 Err(e) => {
                     kill_child(&mut child, pid);
                     let _ = child.wait();
-                    let _ = join_stream_reader(stdout_handle);
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
                     return Err(SkillsError::io(
                         format!("spawning stderr reader for {context}"),
                         e,
@@ -94,10 +105,13 @@ pub(crate) fn run_bounded(
                 }
             }
         }
-        None => None,
+        None => {
+            drop(stderr_tx);
+            None
+        }
     };
 
-    let start = Instant::now();
+    let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
@@ -109,7 +123,7 @@ pub(crate) fn run_bounded(
                         .wait()
                         .map_err(|e| SkillsError::io(format!("waiting for {context}"), e))?;
                 }
-                if start.elapsed() >= timeout {
+                if Instant::now() >= deadline {
                     timed_out = true;
                     kill_child(&mut child, pid);
                     break child
@@ -126,8 +140,14 @@ pub(crate) fn run_bounded(
         }
     };
 
-    let (stdout, stdout_truncated) = join_stream_reader(stdout_handle);
-    let (stderr, stderr_truncated) = join_stream_reader(stderr_handle);
+    // Wait for stream readers within the overall deadline. If a background
+    // descendant still holds stdout/stderr open after the direct child exited,
+    // terminate the process group once the deadline expires so readers unblock.
+    let (stdout, stdout_truncated, stdout_timed_out) =
+        recv_stream_bounded(&stdout_rx, stdout_handle, deadline, &mut child, pid);
+    let (stderr, stderr_truncated, stderr_timed_out) =
+        recv_stream_bounded(&stderr_rx, stderr_handle, deadline, &mut child, pid);
+    timed_out |= stdout_timed_out || stderr_timed_out;
 
     Ok(BoundedOutput {
         status,
@@ -137,6 +157,43 @@ pub(crate) fn run_bounded(
         stderr_truncated,
         timed_out,
     })
+}
+
+fn recv_stream_bounded(
+    rx: &mpsc::Receiver<(Vec<u8>, bool)>,
+    handle: Option<thread::JoinHandle<()>>,
+    deadline: Instant,
+    child: &mut Child,
+    pid: u32,
+) -> (Vec<u8>, bool, bool) {
+    let Some(handle) = handle else {
+        return (Vec::new(), false, false);
+    };
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok((buf, truncated)) => {
+            let _ = handle.join();
+            (buf, truncated, false)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            kill_child(child, pid);
+            // Allow the reader to observe EOF after the process group is killed,
+            // but never block indefinitely if an external process outside the
+            // group still holds a copy of the descriptor.
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok((buf, truncated)) => {
+                    let _ = handle.join();
+                    (buf, truncated, true)
+                }
+                Err(_) => (Vec::new(), false, true),
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
+            (Vec::new(), false, false)
+        }
+    }
 }
 
 fn read_bounded_stream<R: Read>(
@@ -160,13 +217,6 @@ fn read_bounded_stream<R: Read>(
             }
             Err(_) => return (buf, false),
         }
-    }
-}
-
-fn join_stream_reader(handle: Option<thread::JoinHandle<(Vec<u8>, bool)>>) -> (Vec<u8>, bool) {
-    match handle {
-        Some(h) => h.join().unwrap_or_else(|_| (Vec::new(), false)),
-        None => (Vec::new(), false),
     }
 }
 
@@ -629,5 +679,23 @@ mod tests {
             run_bounded(&mut cmd, 1024, 1024, Duration::from_millis(100), "sh sleep").unwrap();
         assert!(out.timed_out);
         assert!(!out.status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_enforces_timeout_when_descendant_holds_pipe() {
+        let start = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 60 >&2 & exit 0"]);
+        let out = run_bounded(
+            &mut cmd,
+            1024,
+            1024,
+            Duration::from_millis(150),
+            "sh bg-pipe",
+        )
+        .unwrap();
+        assert!(out.timed_out);
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 }
