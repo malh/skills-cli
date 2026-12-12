@@ -142,25 +142,19 @@ pub(crate) fn run_bounded(
 
     // Wait for stream readers within the overall deadline. If a background
     // descendant still holds stdout/stderr open after the direct child exited,
-    // terminate the process group once the deadline expires so readers unblock.
-    let (stdout, stdout_truncated, stdout_timed_out) = recv_stream_bounded(
-        &stdout_rx,
-        stdout_handle,
+    // monitor both `limit_hit` and `deadline` and terminate the process group
+    // promptly when either triggers.
+    let mut wait_ctx = StreamWaitCtx {
         deadline,
-        &mut child,
+        limit_hit: &limit_hit,
+        child: &mut child,
         pid,
-        "stdout",
         context,
-    )?;
-    let (stderr, stderr_truncated, stderr_timed_out) = recv_stream_bounded(
-        &stderr_rx,
-        stderr_handle,
-        deadline,
-        &mut child,
-        pid,
-        "stderr",
-        context,
-    )?;
+    };
+    let (stdout, stdout_truncated, stdout_timed_out) =
+        recv_stream_bounded(&stdout_rx, stdout_handle, "stdout", &mut wait_ctx)?;
+    let (stderr, stderr_truncated, stderr_timed_out) =
+        recv_stream_bounded(&stderr_rx, stderr_handle, "stderr", &mut wait_ctx)?;
     timed_out |= stdout_timed_out || stderr_timed_out;
 
     Ok(BoundedOutput {
@@ -173,52 +167,79 @@ pub(crate) fn run_bounded(
     })
 }
 
+struct StreamWaitCtx<'a> {
+    deadline: Instant,
+    limit_hit: &'a AtomicBool,
+    child: &'a mut Child,
+    pid: u32,
+    context: &'a str,
+}
+
 fn recv_stream_bounded(
     rx: &mpsc::Receiver<io::Result<(Vec<u8>, bool)>>,
     handle: Option<thread::JoinHandle<()>>,
-    deadline: Instant,
-    child: &mut Child,
-    pid: u32,
     stream_name: &str,
-    context: &str,
+    ctx: &mut StreamWaitCtx<'_>,
 ) -> Result<(Vec<u8>, bool, bool)> {
     let Some(handle) = handle else {
         return Ok((Vec::new(), false, false));
     };
 
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    match rx.recv_timeout(remaining) {
-        Ok(res) => {
-            let _ = handle.join();
-            let (buf, truncated) = res
-                .map_err(|e| SkillsError::io(format!("reading {stream_name} for {context}"), e))?;
-            if truncated {
-                kill_child(child, pid);
-            }
-            Ok((buf, truncated, false))
+    let mut killed_for_limit = false;
+    loop {
+        if !killed_for_limit && ctx.limit_hit.load(Ordering::Acquire) {
+            kill_child(ctx.child, ctx.pid);
+            killed_for_limit = true;
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            kill_child(child, pid);
-            // Allow the reader to observe EOF after the process group is killed,
-            // but never block indefinitely if an external process outside the
-            // group still holds a copy of the descriptor.
-            match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(res) => {
-                    let _ = handle.join();
-                    let (buf, truncated) = res.map_err(|e| {
-                        SkillsError::io(format!("reading {stream_name} for {context}"), e)
-                    })?;
-                    Ok((buf, truncated, true))
+        let remaining = ctx.deadline.saturating_duration_since(Instant::now());
+        let wait_slice = if killed_for_limit {
+            Duration::from_millis(200)
+        } else {
+            remaining.min(POLL_INTERVAL)
+        };
+        match rx.recv_timeout(wait_slice) {
+            Ok(res) => {
+                let _ = handle.join();
+                let (buf, truncated) = res.map_err(|e| {
+                    SkillsError::io(format!("reading {stream_name} for {}", ctx.context), e)
+                })?;
+                if truncated && !killed_for_limit {
+                    kill_child(ctx.child, ctx.pid);
                 }
-                Err(_) => Ok((Vec::new(), false, true)),
+                return Ok((buf, truncated, false));
             }
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            let _ = handle.join();
-            Err(SkillsError::io(
-                format!("reading {stream_name} for {context}"),
-                io::Error::other("stream reader thread terminated unexpectedly"),
-            ))
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if killed_for_limit {
+                    // Process group was killed for exceeding a stream cap, but an
+                    // external process outside the group still holds the pipe.
+                    return Ok((Vec::new(), false, false));
+                }
+                if Instant::now() >= ctx.deadline {
+                    kill_child(ctx.child, ctx.pid);
+                    // Allow the reader to observe EOF after the process group is
+                    // killed, but never block indefinitely.
+                    match rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(res) => {
+                            let _ = handle.join();
+                            let (buf, truncated) = res.map_err(|e| {
+                                SkillsError::io(
+                                    format!("reading {stream_name} for {}", ctx.context),
+                                    e,
+                                )
+                            })?;
+                            return Ok((buf, truncated, true));
+                        }
+                        Err(_) => return Ok((Vec::new(), false, true)),
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                return Err(SkillsError::io(
+                    format!("reading {stream_name} for {}", ctx.context),
+                    io::Error::other("stream reader thread terminated unexpectedly"),
+                ));
+            }
         }
     }
 }
@@ -759,5 +780,18 @@ mod tests {
         .unwrap();
         assert!(out.timed_out);
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_kills_descendant_exceeding_stderr_cap_after_child_exits() {
+        let start = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "(sleep 0.05; printf 'abcdef' >&2; sleep 60) & exit 0"]);
+        let out = run_bounded(&mut cmd, 1024, 2, Duration::from_secs(5), "sh bg-cap").unwrap();
+        assert!(out.stderr_truncated);
+        assert_eq!(out.stderr, b"ab");
+        assert!(!out.timed_out);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }
