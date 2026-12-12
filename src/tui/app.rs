@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -945,8 +944,7 @@ pub(crate) enum DiscoverPreviewState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DiscoverRenderedPreviewKey {
-    pub(crate) content_hash: u64,
-    pub(crate) content_len: usize,
+    pub(crate) content: String,
     pub(crate) pane_width: usize,
     pub(crate) theme_gen: Generation,
 }
@@ -966,19 +964,19 @@ impl DiscoverRenderedPreviewCache {
         theme: Theme,
         pane_width: usize,
     ) -> &[Line<'static>] {
-        let mut hasher = DefaultHasher::new();
-        content.hash(&mut hasher);
-        let key = DiscoverRenderedPreviewKey {
-            content_hash: hasher.finish(),
-            content_len: content.len(),
-            pane_width,
-            theme_gen: theme.generation(),
-        };
-        if self.key.as_ref() != Some(&key) {
+        let theme_gen = theme.generation();
+        let cache_hit = self.key.as_ref().is_some_and(|k| {
+            k.pane_width == pane_width && k.theme_gen == theme_gen && k.content == content
+        });
+        if !cache_hit {
             let parsed = parse_skill_doc(content);
             let rendered = render_skill_doc_with_metadata(&parsed, theme, pane_width);
             self.lines = rendered.lines;
-            self.key = Some(key);
+            self.key = Some(DiscoverRenderedPreviewKey {
+                content: content.to_string(),
+                pane_width,
+                theme_gen,
+            });
         }
         &self.lines
     }

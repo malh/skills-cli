@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use ratatui::style::{Modifier, Style};
@@ -2376,7 +2376,7 @@ fn parse_inline_spans_depth(
     let mut i = 0usize;
 
     let link_matches = precompute_markdown_links(text);
-    let mut failed_backtick_lens: HashSet<usize> = HashSet::new();
+    let backtick_runs = precompute_backtick_runs(text);
     let mut no_triple_star = false;
     let mut no_triple_under = false;
     let mut no_double_star = false;
@@ -2403,28 +2403,25 @@ fn parse_inline_spans_depth(
         if bytes[i] == b'`' {
             let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
             let content_start = i + ticks;
-            if !failed_backtick_lens.contains(&ticks) {
-                if let Some(end_rel) = find_closing_backticks(&text[content_start..], ticks) {
-                    flush_plain(&mut plain, &mut spans);
-                    let raw_code = &text[content_start..content_start + end_rel];
-                    let code = if raw_code.len() >= 2
-                        && raw_code.starts_with(' ')
-                        && raw_code.ends_with(' ')
-                    {
-                        &raw_code[1..raw_code.len() - 1]
-                    } else {
-                        raw_code
-                    };
-                    let display = if theme.no_color {
-                        format!("`{code}`")
-                    } else {
-                        code.to_string()
-                    };
-                    spans.push(Span::styled(display, base.patch(theme.md_inline_code())));
-                    i = content_start + end_rel + ticks;
-                    continue;
-                }
-                failed_backtick_lens.insert(ticks);
+            if let Some(close_pos) = find_next_backtick_run(&backtick_runs, ticks, content_start) {
+                flush_plain(&mut plain, &mut spans);
+                let raw_code = &text[content_start..close_pos];
+                let code = if raw_code.len() >= 2
+                    && raw_code.starts_with(' ')
+                    && raw_code.ends_with(' ')
+                {
+                    &raw_code[1..raw_code.len() - 1]
+                } else {
+                    raw_code
+                };
+                let display = if theme.no_color {
+                    format!("`{code}`")
+                } else {
+                    code.to_string()
+                };
+                spans.push(Span::styled(display, base.patch(theme.md_inline_code())));
+                i = close_pos + ticks;
+                continue;
             }
             // Emit the entire unmatched backtick run at once so nested ticks aren't re-evaluated.
             plain.push_str(&text[i..content_start]);
@@ -2707,21 +2704,36 @@ fn precompute_markdown_links(text: &str) -> HashMap<usize, (usize, usize)> {
     link_matches
 }
 
-fn find_closing_backticks(s: &str, ticks: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut idx = 0;
+/// Precomputes sorted byte offsets of all maximal backtick runs grouped by run length
+/// in a single `O(n)` pass so distinct unmatched backtick lengths never rescan the suffix.
+fn precompute_backtick_runs(text: &str) -> HashMap<usize, Vec<usize>> {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'`') {
+        return HashMap::new();
+    }
+    let mut runs: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut idx = 0usize;
     while idx < bytes.len() {
         if bytes[idx] == b'`' {
             let run = bytes[idx..].iter().take_while(|&&b| b == b'`').count();
-            if run == ticks {
-                return Some(idx);
-            }
+            runs.entry(run).or_default().push(idx);
             idx += run;
         } else {
             idx += 1;
         }
     }
-    None
+    runs
+}
+
+/// Finds the first backtick run of exact length `ticks` starting at or after `from_pos`.
+fn find_next_backtick_run(
+    runs: &HashMap<usize, Vec<usize>>,
+    ticks: usize,
+    from_pos: usize,
+) -> Option<usize> {
+    let positions = runs.get(&ticks)?;
+    let slot = positions.partition_point(|&pos| pos < from_pos);
+    positions.get(slot).copied()
 }
 
 fn is_bare_url_boundary(text: &str, pos: usize) -> bool {
@@ -2854,6 +2866,24 @@ mod tests {
             start.elapsed()
         );
         assert!(!spans.is_empty());
+
+        // Distinct unmatched backtick run lengths (1, 2, 3, ..., 400).
+        let mut distinct_ticks = String::new();
+        for len in 1..=400 {
+            for _ in 0..len {
+                distinct_ticks.push('`');
+            }
+            distinct_ticks.push('a');
+        }
+        let start = Instant::now();
+        let spans = parse_inline_spans(&distinct_ticks, Style::default(), theme);
+        assert!(
+            start.elapsed().as_secs() < 2,
+            "distinct unmatched backtick runs took {:?} (expected linear time)",
+            start.elapsed()
+        );
+        let combined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(combined, distinct_ticks);
     }
 
     #[test]
