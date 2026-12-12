@@ -9,9 +9,10 @@ use url::Url;
 use crate::config::{read_lock, read_manifest};
 use crate::env;
 use crate::error::{Result, SkillsError};
+#[cfg(not(windows))]
+use crate::sanitize::quote_shell_arg_if_needed;
 use crate::sanitize::{
-    MAX_DESCRIPTION_CHARS, MAX_RESULTS, quote_shell_arg_if_needed, sanitize_terminal_field,
-    strip_controls,
+    MAX_DESCRIPTION_CHARS, MAX_RESULTS, is_safe_identifier, sanitize_terminal_field, strip_controls,
 };
 use crate::source::parse_source;
 use crate::types::{
@@ -533,18 +534,44 @@ fn normalize_description(desc: Option<&str>) -> Option<String> {
 
 pub(crate) fn build_install_command(source: &str, skill: Option<&str>) -> String {
     let clean_source = strip_controls(source);
-    let quoted_source = quote_shell_arg_if_needed(&clean_source);
-    let source_prefix = if clean_source.starts_with('-') {
-        "-- "
-    } else {
-        ""
-    };
-    match skill {
-        Some(s) if !s.is_empty() => {
-            let quoted_skill = quote_shell_arg_if_needed(s);
-            format!("skills add {source_prefix}{quoted_source} --skill {quoted_skill}")
+    let clean_skill = skill.filter(|s| !s.is_empty()).map(strip_controls);
+
+    let source_safe = is_safe_identifier(&clean_source);
+    let skill_safe = clean_skill.as_deref().is_none_or(is_safe_identifier);
+
+    if source_safe && skill_safe {
+        return match clean_skill {
+            Some(s) => format!("skills add {clean_source} --skill {s}"),
+            None => format!("skills add {clean_source}"),
+        };
+    }
+
+    // On Windows, single quotes are not recognized by cmd.exe (so `&`, `|`, `%VAR%`
+    // would still execute if pasted into cmd.exe). Emit structured fields instead
+    // of a runnable command when identifiers contain unsafe characters.
+    #[cfg(windows)]
+    {
+        match clean_skill {
+            Some(s) => format!("source={clean_source:?} skill={s:?} (unsafe characters)"),
+            None => format!("source={clean_source:?} (unsafe characters)"),
         }
-        _ => format!("skills add {source_prefix}{quoted_source}"),
+    }
+
+    #[cfg(not(windows))]
+    {
+        let quoted_source = quote_shell_arg_if_needed(&clean_source);
+        let source_prefix = if clean_source.starts_with('-') {
+            "-- "
+        } else {
+            ""
+        };
+        match clean_skill {
+            Some(s) => {
+                let quoted_skill = quote_shell_arg_if_needed(&s);
+                format!("skills add {source_prefix}{quoted_source} --skill {quoted_skill}")
+            }
+            None => format!("skills add {source_prefix}{quoted_source}"),
+        }
     }
 }
 
@@ -1896,22 +1923,27 @@ skills = ["mise-helper"]
             build_install_command("owner/repo", Some("safe-skill")),
             "skills add owner/repo --skill safe-skill"
         );
-        assert_eq!(
-            build_install_command("owner/repo; id", Some("$(whoami)")),
-            "skills add 'owner/repo; id' --skill '$(whoami)'"
-        );
-        assert_eq!(
-            build_install_command("owner/repo`id`", None),
-            "skills add 'owner/repo`id`'"
-        );
-        #[cfg(windows)]
-        let expected_quoted = "skills add -- '-evil''repo' --skill 'a''b'";
         #[cfg(not(windows))]
-        let expected_quoted = "skills add -- '-evil'\\''repo' --skill 'a'\\''b'";
-        assert_eq!(
-            build_install_command("-evil'repo\n\x1b[31m", Some("a'b")),
-            expected_quoted
-        );
+        {
+            assert_eq!(
+                build_install_command("owner/repo; id", Some("$(whoami)")),
+                "skills add 'owner/repo; id' --skill '$(whoami)'"
+            );
+            assert_eq!(
+                build_install_command("owner/repo`id`", None),
+                "skills add 'owner/repo`id`'"
+            );
+            assert_eq!(
+                build_install_command("-evil'repo\n\x1b[31m", Some("a'b")),
+                "skills add -- '-evil'\\''repo' --skill 'a'\\''b'"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let cmd = build_install_command("owner/repo & calc", Some("a'b"));
+            assert!(!cmd.starts_with("skills add "));
+            assert!(cmd.contains("unsafe characters"));
+        }
     }
 
     #[test]
