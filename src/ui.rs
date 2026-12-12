@@ -1,5 +1,7 @@
-use comfy_table::{Color, ContentArrangement, Table, presets};
+use comfy_table::{Cell, Color, ContentArrangement, Table, presets};
 use console::style;
+
+use crate::sanitize::{MAX_FIELD_CHARS, sanitize_terminal_field};
 
 // Unified Linear / Vercel Minimal CLI table colors (matching `tui::theme`).
 pub(crate) const TABLE_ACCENT: Color = Color::Rgb {
@@ -33,6 +35,13 @@ const ANSI_ACCENT: u8 = 104;
 const ANSI_OK: u8 = 72;
 const ANSI_WARN: u8 = 179;
 const ANSI_ERROR: u8 = 167;
+
+/// Builds a table cell from untrusted remote/external text after stripping
+/// terminal control sequences and capping length so `comfy-table` cannot pass
+/// through raw escapes or amplify memory on pathological inputs.
+pub(crate) fn safe_cell(s: &str) -> Cell {
+    Cell::new(sanitize_terminal_field(s, MAX_FIELD_CHARS))
+}
 
 /// Builds a borderless jdx-style table (`presets::NOTHING`).
 pub(crate) fn borderless_table() -> Table {

@@ -9,6 +9,11 @@ use url::Url;
 use crate::config::{read_lock, read_manifest};
 use crate::env;
 use crate::error::{Result, SkillsError};
+#[cfg(not(windows))]
+use crate::sanitize::quote_shell_arg_if_needed;
+use crate::sanitize::{
+    MAX_DESCRIPTION_CHARS, MAX_RESULTS, is_safe_identifier, sanitize_terminal_field, strip_controls,
+};
 use crate::source::parse_source;
 use crate::types::{
     BrowseFeed, InstallScope, SearchProvider, SearchReport, SearchResult, SearchSource,
@@ -22,6 +27,7 @@ pub const MAX_FEED_LIMIT: usize = 200;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_PREVIEW_BYTES: usize = 128 * 1024;
+const MAX_TOTAL_DESCRIPTION_BYTES: usize = 64 * 1024;
 const USER_AGENT: &str = concat!("skills-cli/", env!("CARGO_PKG_VERSION"));
 
 const OFFICIAL_OWNERS: &[&str] = &[
@@ -521,10 +527,51 @@ fn is_official_source(source: &str) -> bool {
         .any(|o| o.eq_ignore_ascii_case(owner))
 }
 
+fn normalize_description(desc: Option<&str>) -> Option<String> {
+    desc.map(|d| sanitize_terminal_field(d, MAX_DESCRIPTION_CHARS))
+        .filter(|d| !d.is_empty())
+}
+
 pub(crate) fn build_install_command(source: &str, skill: Option<&str>) -> String {
-    match skill {
-        Some(s) if !s.is_empty() => format!("skills add {source} --skill {s}"),
-        _ => format!("skills add {source}"),
+    let clean_source = strip_controls(source);
+    let clean_skill = skill.filter(|s| !s.is_empty()).map(strip_controls);
+
+    let source_safe = is_safe_identifier(&clean_source);
+    let skill_safe = clean_skill.as_deref().is_none_or(is_safe_identifier);
+
+    if source_safe && skill_safe {
+        return match clean_skill {
+            Some(s) => format!("skills add {clean_source} --skill {s}"),
+            None => format!("skills add {clean_source}"),
+        };
+    }
+
+    // On Windows, single quotes are not recognized by cmd.exe (so `&`, `|`, `%VAR%`
+    // would still execute if pasted into cmd.exe). Emit structured fields instead
+    // of a runnable command when identifiers contain unsafe characters.
+    #[cfg(windows)]
+    {
+        match clean_skill {
+            Some(s) => format!("source={clean_source:?} skill={s:?} (unsafe characters)"),
+            None => format!("source={clean_source:?} (unsafe characters)"),
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let quoted_source = quote_shell_arg_if_needed(&clean_source);
+        let source_prefix = if clean_source.starts_with('-') {
+            "-- "
+        } else {
+            ""
+        };
+        match clean_skill {
+            Some(s) => {
+                let quoted_skill = quote_shell_arg_if_needed(&s);
+                format!("skills add {source_prefix}{quoted_source} --skill {quoted_skill}")
+            }
+            None => format!("skills add {source_prefix}{quoted_source}"),
+        }
     }
 }
 
@@ -752,8 +799,12 @@ pub(crate) fn fetch_leaderboard_with_client(
         },
         SearchSource::All => {
             match skills_sh.fetch_leaderboard(feed) {
-                Ok(items) => {
+                Ok(mut items) => {
                     succeeded += 1;
+                    items.truncate(MAX_RESULTS);
+                    for item in &mut items {
+                        item.description = normalize_description(item.description.as_deref());
+                    }
                     results.extend(items);
                 }
                 Err(err) => {
@@ -768,23 +819,33 @@ pub(crate) fn fetch_leaderboard_with_client(
             }
             // Enrich with GitHub top skill repos if available (non-fatal if rate-limited).
             match github.fetch_leaderboard(feed, 30) {
-                Ok(gh_items) => {
+                Ok(mut gh_items) => {
                     succeeded += 1;
+                    gh_items.truncate(MAX_RESULTS);
                     let mut repo_meta: BTreeMap<String, SearchResult> = BTreeMap::new();
-                    for item in gh_items {
+                    for mut item in gh_items {
+                        item.description = normalize_description(item.description.as_deref());
                         let norm = item.source.trim().to_ascii_lowercase();
                         repo_meta.insert(norm, item);
                     }
                     let mut seen_repos = BTreeSet::new();
+                    let mut desc_budget = MAX_TOTAL_DESCRIPTION_BYTES;
                     for item in &mut results {
+                        if let Some(d) = &item.description {
+                            desc_budget = desc_budget.saturating_sub(d.len());
+                        }
                         let norm = item.source.trim().to_ascii_lowercase();
                         seen_repos.insert(norm.clone());
                         if let Some(meta) = repo_meta.get(&norm) {
                             if item.stars.is_none() {
                                 item.stars = meta.stars;
                             }
-                            if item.description.is_none() {
-                                item.description.clone_from(&meta.description);
+                            if item.description.is_none()
+                                && let Some(desc) = &meta.description
+                                && desc.len() <= desc_budget
+                            {
+                                desc_budget -= desc.len();
+                                item.description = Some(desc.clone());
                             }
                             if !item.providers.contains(&SearchProvider::Github) {
                                 item.providers.push(SearchProvider::Github);
@@ -792,8 +853,18 @@ pub(crate) fn fetch_leaderboard_with_client(
                         }
                     }
                     // Append unique GitHub-only top skill repos after skills.sh leaderboard
-                    for (norm, item) in repo_meta {
+                    for (norm, mut item) in repo_meta {
+                        if results.len() >= MAX_RESULTS {
+                            break;
+                        }
                         if !seen_repos.contains(&norm) {
+                            if let Some(desc) = &item.description {
+                                if desc.len() <= desc_budget {
+                                    desc_budget -= desc.len();
+                                } else {
+                                    item.description = None;
+                                }
+                            }
                             results.push(item);
                         }
                     }
@@ -898,7 +969,8 @@ fn merge_and_deduplicate(raw: Vec<SearchResult>) -> Vec<SearchResult> {
     let mut by_key: BTreeMap<(String, Option<String>), SearchResult> = BTreeMap::new();
     let mut repo_metadata: BTreeMap<String, SearchResult> = BTreeMap::new();
 
-    for item in raw {
+    for mut item in raw.into_iter().take(MAX_RESULTS * 2) {
+        item.description = normalize_description(item.description.as_deref());
         let norm_source = item.source.trim().to_ascii_lowercase();
         let norm_skill = item
             .skill
@@ -914,6 +986,9 @@ fn merge_and_deduplicate(raw: Vec<SearchResult>) -> Vec<SearchResult> {
         }
 
         let key = (norm_source, norm_skill);
+        if by_key.len() >= MAX_RESULTS && !by_key.contains_key(&key) {
+            continue;
+        }
         by_key
             .entry(key)
             .and_modify(|existing| merge_into(existing, &item))
@@ -927,10 +1002,21 @@ fn merge_and_deduplicate(raw: Vec<SearchResult>) -> Vec<SearchResult> {
         .filter_map(|(src, skill)| skill.as_ref().map(|_| src.clone()))
         .collect();
 
-    let mut out = Vec::with_capacity(by_key.len());
+    let mut out = Vec::with_capacity(by_key.len().min(MAX_RESULTS));
+    let mut desc_budget = MAX_TOTAL_DESCRIPTION_BYTES;
     for ((norm_source, norm_skill), mut entry) in by_key {
+        if out.len() >= MAX_RESULTS {
+            break;
+        }
         if norm_skill.is_none() && repos_with_skills.contains(&norm_source) {
             continue;
+        }
+        if let Some(d) = &entry.description {
+            if d.len() <= desc_budget {
+                desc_budget -= d.len();
+            } else {
+                entry.description = None;
+            }
         }
         if norm_skill.is_some()
             && let Some(repo_meta) = repo_metadata.get(&norm_source)
@@ -938,8 +1024,12 @@ fn merge_and_deduplicate(raw: Vec<SearchResult>) -> Vec<SearchResult> {
             if entry.stars.is_none() {
                 entry.stars = repo_meta.stars;
             }
-            if entry.description.is_none() {
-                entry.description.clone_from(&repo_meta.description);
+            if entry.description.is_none()
+                && let Some(desc) = &repo_meta.description
+                && desc.len() <= desc_budget
+            {
+                desc_budget -= desc.len();
+                entry.description = Some(desc.clone());
             }
             for &p in &repo_meta.providers {
                 if !entry.providers.contains(&p) {
@@ -1825,5 +1915,88 @@ skills = ["mise-helper"]
         assert!(items[1].already_installed);
         assert!(items[2].already_installed);
         assert!(!items[3].already_installed);
+    }
+
+    #[test]
+    fn build_install_command_quotes_shell_metacharacters_and_strips_controls() {
+        assert_eq!(
+            build_install_command("owner/repo", Some("safe-skill")),
+            "skills add owner/repo --skill safe-skill"
+        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                build_install_command("owner/repo; id", Some("$(whoami)")),
+                "skills add 'owner/repo; id' --skill '$(whoami)'"
+            );
+            assert_eq!(
+                build_install_command("owner/repo`id`", None),
+                "skills add 'owner/repo`id`'"
+            );
+            assert_eq!(
+                build_install_command("-evil'repo\n\x1b[31m", Some("a'b")),
+                "skills add -- '-evil'\\''repo' --skill 'a'\\''b'"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let cmd = build_install_command("owner/repo & calc", Some("a'b"));
+            assert!(!cmd.starts_with("skills add "));
+            assert!(cmd.contains("unsafe characters"));
+        }
+    }
+
+    #[test]
+    fn merge_results_caps_items_and_total_description_memory() {
+        let huge_desc = "D".repeat(100_000);
+        let mut items = Vec::with_capacity(10_001);
+        items.push(SearchResult {
+            name: "repo".to_string(),
+            source: "owner/repo".to_string(),
+            skill: None,
+            description: Some(huge_desc),
+            provider: SearchProvider::Github,
+            providers: vec![SearchProvider::Github],
+            url: String::new(),
+            installs: None,
+            stars: Some(42),
+            change: None,
+            official: false,
+            already_installed: false,
+            installed_scopes: Vec::new(),
+            install_command: build_install_command("owner/repo", None),
+        });
+        for i in 0..10_000 {
+            let skill = format!("skill-{i}");
+            items.push(SearchResult {
+                name: skill.clone(),
+                source: "owner/repo".to_string(),
+                skill: Some(skill.clone()),
+                description: None,
+                provider: SearchProvider::SkillsSh,
+                providers: vec![SearchProvider::SkillsSh],
+                url: String::new(),
+                installs: Some(10),
+                stars: None,
+                change: None,
+                official: false,
+                already_installed: false,
+                installed_scopes: Vec::new(),
+                install_command: build_install_command("owner/repo", Some(&skill)),
+            });
+        }
+
+        let merged = merge_and_deduplicate(items);
+        assert!(merged.len() <= MAX_RESULTS);
+        let total_desc_bytes: usize = merged
+            .iter()
+            .filter_map(|r| r.description.as_ref().map(String::len))
+            .sum();
+        assert!(total_desc_bytes <= MAX_TOTAL_DESCRIPTION_BYTES);
+        for item in &merged {
+            if let Some(d) = &item.description {
+                assert!(d.chars().count() <= MAX_DESCRIPTION_CHARS);
+            }
+        }
     }
 }

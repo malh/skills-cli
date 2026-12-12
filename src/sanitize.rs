@@ -130,6 +130,31 @@ fn skip_st_terminated(bytes: &[u8], mut i: usize, allow_bel: bool) -> usize {
     i
 }
 
+/// Sanitizes untrusted remote text for single-line terminal table cells or
+/// CLI status output: strips all ANSI/control/bidi sequences and truncates to
+/// at most `max_chars` Unicode scalar values.
+pub(crate) fn sanitize_terminal_field(input: &str, max_chars: usize) -> String {
+    let clean = strip_controls(input);
+    truncate_chars(&clean, max_chars).to_string()
+}
+
+/// Quotes `input` for the current platform's shell when it is not already a
+/// safe allow-listed identifier.
+pub(crate) fn quote_shell_arg_if_needed(input: &str) -> String {
+    let clean = strip_controls(input);
+    if is_safe_identifier(&clean) {
+        return clean.into_owned();
+    }
+    #[cfg(windows)]
+    {
+        shell_quote_powershell(&clean)
+    }
+    #[cfg(not(windows))]
+    {
+        shell_quote_posix(&clean)
+    }
+}
+
 /// Truncates `input` to at most `max_chars` Unicode scalar values on a valid
 /// UTF-8 character boundary.
 pub(crate) fn truncate_chars(input: &str, max_chars: usize) -> &str {
