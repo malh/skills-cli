@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use log::warn;
 
 use crate::error::{Result, SkillsError};
+use crate::fsutil::{clear_dir_special_bits, copy_file_no_follow_sanitized, reject_symlink};
 
 const SKIP_WALK_DIRS: &[&str] = &[".git", "node_modules", "target", ".agent", ".agents"];
 
@@ -327,9 +328,48 @@ fn relative_slash(root: &Path, path: &Path) -> Option<String> {
     }
 }
 
-/// Copies a skill directory into `dest`, rejecting ANY symlinks inside the skill.
+/// Copies a skill directory into `dest`, rejecting ANY symlinks inside the skill,
+/// copying files via open-then-inspect (`O_NOFOLLOW`), and stripping privileged
+/// Unix mode bits (setuid/setgid/sticky).
 pub(crate) fn copy_skill_dir_rejecting_symlinks(src: &Path, dest: &Path) -> Result<()> {
-    xx::file::mkdirp(dest)?;
+    let src_meta = fs::symlink_metadata(src)
+        .map_err(|e| SkillsError::io(format!("lstat {}", src.display()), e))?;
+    if src_meta.file_type().is_symlink() {
+        return Err(SkillsError::SymlinkRejected {
+            path: src.to_path_buf(),
+        });
+    }
+    if !src_meta.file_type().is_dir() {
+        return Err(SkillsError::NotADirectory {
+            path: src.to_path_buf(),
+        });
+    }
+
+    match fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(SkillsError::UnsafeSymlink {
+                path: dest.to_path_buf(),
+            });
+        }
+        Ok(meta) if !meta.file_type().is_dir() => {
+            return Err(SkillsError::NotADirectory {
+                path: dest.to_path_buf(),
+            });
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(dest).map_err(|e| {
+                SkillsError::io(format!("creating directory {}", dest.display()), e)
+            })?;
+            clear_dir_special_bits(dest)?;
+        }
+        Err(err) => {
+            return Err(SkillsError::io(
+                format!("inspecting {}", dest.display()),
+                err,
+            ));
+        }
+    }
 
     let mut entries: Vec<_> = fs::read_dir(src)
         .map_err(|e| SkillsError::io(format!("reading {}", src.display()), e))?
@@ -351,15 +391,11 @@ pub(crate) fn copy_skill_dir_rejecting_symlinks(src: &Path, dest: &Path) -> Resu
         if ft.is_symlink() {
             return Err(SkillsError::SymlinkRejected { path: src_path });
         }
+        reject_symlink(&dst_path)?;
         if ft.is_dir() {
             copy_skill_dir_rejecting_symlinks(&src_path, &dst_path)?;
         } else if ft.is_file() {
-            xx::file::copy(&src_path, &dst_path)?;
-            #[cfg(unix)]
-            {
-                let perms = meta.permissions();
-                let _ = fs::set_permissions(&dst_path, perms);
-            }
+            copy_file_no_follow_sanitized(&src_path, &dst_path)?;
         }
     }
     Ok(())
@@ -564,5 +600,33 @@ mod tests {
         copy_skill_dir_rejecting_symlinks(src.path(), dst.path()).unwrap();
         assert!(dst.path().join("SKILL.md").exists());
         assert!(!dst.path().join("node_modules").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_skill_dir_strips_setuid_and_setgid_bits() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let src = tempfile::TempDir::new().unwrap();
+        let dst = tempfile::TempDir::new().unwrap();
+        let suid_bin = src.path().join("suid.sh");
+        let sgid_bin = src.path().join("sgid.sh");
+        fs::write(&suid_bin, "#!/bin/sh\n").unwrap();
+        fs::write(&sgid_bin, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&suid_bin, fs::Permissions::from_mode(0o4755)).unwrap();
+        fs::set_permissions(&sgid_bin, fs::Permissions::from_mode(0o2755)).unwrap();
+
+        copy_skill_dir_rejecting_symlinks(src.path(), dst.path()).unwrap();
+
+        let suid_dst_mode = fs::symlink_metadata(dst.path().join("suid.sh"))
+            .unwrap()
+            .mode();
+        let sgid_dst_mode = fs::symlink_metadata(dst.path().join("sgid.sh"))
+            .unwrap()
+            .mode();
+        assert_eq!(suid_dst_mode & 0o7000, 0);
+        assert_eq!(suid_dst_mode & 0o777, 0o755);
+        assert_eq!(sgid_dst_mode & 0o7000, 0);
+        assert_eq!(sgid_dst_mode & 0o777, 0o755);
     }
 }

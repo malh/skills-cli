@@ -366,6 +366,16 @@ pub enum SkillsError {
     )]
     NotADirectory { path: PathBuf },
 
+    #[error(
+        "Refusing special permission bits ({mode:#o}) on \"{}\"",
+        path.display()
+    )]
+    #[diagnostic(
+        code(skills::security::privileged_mode_rejected),
+        help("Setuid, setgid, and sticky bits are stripped and disallowed in installed skills")
+    )]
+    PrivilegedModeRejected { path: PathBuf, mode: u32 },
+
     #[error("Non-UTF-8 path encountered in {}", path.display())]
     #[diagnostic(
         code(skills::hash::non_utf8_path),
