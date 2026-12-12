@@ -126,10 +126,10 @@ pub(crate) fn collect_desired_links(
     collect_desired_links_with_mode(cwd, manifest, lock, false)
 }
 
-/// Normalizes a link name for case-insensitive collision detection across all
-/// platforms (failing closed on case-variant collisions).
+/// Normalizes a link name for case-insensitive and Windows trailing-dot/space
+/// collision detection across all platforms (failing closed on aliases).
 fn fold_link_name(name: &str) -> String {
-    name.to_lowercase()
+    name.trim_end_matches(['.', ' ']).to_lowercase()
 }
 
 pub(crate) fn collect_desired_links_with_mode(
@@ -910,5 +910,17 @@ mod tests {
         );
         // External symlink must remain untouched.
         assert_eq!(fs::read_link(&ext_link).unwrap(), outside_skill);
+
+        // 3. Windows trailing-dot alias (`report.` vs `report`) -> LinkCollision
+        let mut locked_dot = BTreeMap::new();
+        locked_dot.insert("repo-a".to_string(), mk_locked("repo-a", "report."));
+        locked_dot.insert("repo-b".to_string(), mk_locked("repo-b", "report"));
+        let lock_dot = SkillsLock {
+            version: 2,
+            repos: locked_dot,
+        };
+        let dot_collision =
+            collect_desired_links(&root, &manifest_two, Some(&lock_dot)).unwrap_err();
+        assert!(matches!(dot_collision, SkillsError::LinkCollision(_)));
     }
 }
