@@ -165,19 +165,25 @@ pub(crate) fn shell_quote_posix(input: &str) -> String {
     quoted
 }
 
-/// Single-quotes `input` for PowerShell, escaping embedded single quotes as `''`.
+/// Single-quotes `input` for PowerShell, escaping embedded ASCII and Unicode
+/// smart single-quote delimiters by doubling them.
 pub(crate) fn shell_quote_powershell(input: &str) -> String {
     let mut quoted = String::with_capacity(input.len() + 2);
     quoted.push('\'');
     for ch in input.chars() {
-        if ch == '\'' {
-            quoted.push_str("''");
+        if is_powershell_single_quote(ch) {
+            quoted.push(ch);
+            quoted.push(ch);
         } else {
             quoted.push(ch);
         }
     }
     quoted.push('\'');
     quoted
+}
+
+fn is_powershell_single_quote(ch: char) -> bool {
+    matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
 }
 
 #[cfg(test)]
@@ -230,6 +236,14 @@ mod tests {
         assert_eq!(shell_quote_posix("a'b; $(id)"), "'a'\\''b; $(id)'");
         assert_eq!(shell_quote_posix(""), "''");
         assert_eq!(shell_quote_powershell("a'b; $(id)"), "'a''b; $(id)'");
+        assert_eq!(
+            shell_quote_powershell("x\u{2019}; Write-Output PWNED; #"),
+            "'x\u{2019}\u{2019}; Write-Output PWNED; #'"
+        );
+        assert_eq!(
+            shell_quote_powershell("\u{2018}\u{201A}\u{201B}"),
+            "'\u{2018}\u{2018}\u{201A}\u{201A}\u{201B}\u{201B}'"
+        );
         assert_eq!(shell_quote_powershell(""), "''");
     }
 }

@@ -1,5 +1,5 @@
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,10 +143,24 @@ pub(crate) fn run_bounded(
     // Wait for stream readers within the overall deadline. If a background
     // descendant still holds stdout/stderr open after the direct child exited,
     // terminate the process group once the deadline expires so readers unblock.
-    let (stdout, stdout_truncated, stdout_timed_out) =
-        recv_stream_bounded(&stdout_rx, stdout_handle, deadline, &mut child, pid);
-    let (stderr, stderr_truncated, stderr_timed_out) =
-        recv_stream_bounded(&stderr_rx, stderr_handle, deadline, &mut child, pid);
+    let (stdout, stdout_truncated, stdout_timed_out) = recv_stream_bounded(
+        &stdout_rx,
+        stdout_handle,
+        deadline,
+        &mut child,
+        pid,
+        "stdout",
+        context,
+    )?;
+    let (stderr, stderr_truncated, stderr_timed_out) = recv_stream_bounded(
+        &stderr_rx,
+        stderr_handle,
+        deadline,
+        &mut child,
+        pid,
+        "stderr",
+        context,
+    )?;
     timed_out |= stdout_timed_out || stderr_timed_out;
 
     Ok(BoundedOutput {
@@ -160,21 +174,25 @@ pub(crate) fn run_bounded(
 }
 
 fn recv_stream_bounded(
-    rx: &mpsc::Receiver<(Vec<u8>, bool)>,
+    rx: &mpsc::Receiver<io::Result<(Vec<u8>, bool)>>,
     handle: Option<thread::JoinHandle<()>>,
     deadline: Instant,
     child: &mut Child,
     pid: u32,
-) -> (Vec<u8>, bool, bool) {
+    stream_name: &str,
+    context: &str,
+) -> Result<(Vec<u8>, bool, bool)> {
     let Some(handle) = handle else {
-        return (Vec::new(), false, false);
+        return Ok((Vec::new(), false, false));
     };
 
     let remaining = deadline.saturating_duration_since(Instant::now());
     match rx.recv_timeout(remaining) {
-        Ok((buf, truncated)) => {
+        Ok(res) => {
             let _ = handle.join();
-            (buf, truncated, false)
+            let (buf, truncated) = res
+                .map_err(|e| SkillsError::io(format!("reading {stream_name} for {context}"), e))?;
+            Ok((buf, truncated, false))
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             kill_child(child, pid);
@@ -182,16 +200,22 @@ fn recv_stream_bounded(
             // but never block indefinitely if an external process outside the
             // group still holds a copy of the descriptor.
             match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok((buf, truncated)) => {
+                Ok(res) => {
                     let _ = handle.join();
-                    (buf, truncated, true)
+                    let (buf, truncated) = res.map_err(|e| {
+                        SkillsError::io(format!("reading {stream_name} for {context}"), e)
+                    })?;
+                    Ok((buf, truncated, true))
                 }
-                Err(_) => (Vec::new(), false, true),
+                Err(_) => Ok((Vec::new(), false, true)),
             }
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             let _ = handle.join();
-            (Vec::new(), false, false)
+            Err(SkillsError::io(
+                format!("reading {stream_name} for {context}"),
+                io::Error::other("stream reader thread terminated unexpectedly"),
+            ))
         }
     }
 }
@@ -200,22 +224,23 @@ fn read_bounded_stream<R: Read>(
     mut reader: R,
     cap: usize,
     limit_hit: &AtomicBool,
-) -> (Vec<u8>, bool) {
+) -> io::Result<(Vec<u8>, bool)> {
     let mut buf = Vec::with_capacity(cap.min(STREAM_CHUNK_SIZE));
     let mut chunk = [0u8; STREAM_CHUNK_SIZE];
     loop {
         match reader.read(&mut chunk) {
-            Ok(0) => return (buf, false),
+            Ok(0) => return Ok((buf, false)),
             Ok(n) => {
                 let remaining = cap.saturating_sub(buf.len());
                 let take = n.min(remaining);
                 buf.extend_from_slice(&chunk[..take]);
                 if n > remaining {
                     limit_hit.store(true, Ordering::Release);
-                    return (buf, true);
+                    return Ok((buf, true));
                 }
             }
-            Err(_) => return (buf, false),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
         }
     }
 }
@@ -679,6 +704,40 @@ mod tests {
             run_bounded(&mut cmd, 1024, 1024, Duration::from_millis(100), "sh sleep").unwrap();
         assert!(out.timed_out);
         assert!(!out.status.success());
+    }
+
+    #[test]
+    fn read_bounded_stream_retries_interrupted_and_propagates_errors() {
+        struct FlakyReader {
+            step: usize,
+        }
+        impl Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.step += 1;
+                match self.step {
+                    1 => Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR")),
+                    2 => {
+                        buf[..2].copy_from_slice(b"ok");
+                        Ok(2)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe failed"))
+            }
+        }
+
+        let flag = AtomicBool::new(false);
+        let (bytes, truncated) = read_bounded_stream(FlakyReader { step: 0 }, 16, &flag).unwrap();
+        assert_eq!(bytes, b"ok");
+        assert!(!truncated);
+
+        let err = read_bounded_stream(FailingReader, 16, &flag).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[cfg(unix)]
