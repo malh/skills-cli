@@ -10,9 +10,9 @@ use crate::config::assert_safe_name;
 use crate::discovery::{copy_skill_dir_rejecting_symlinks, discover_skills, rewrite_skill_md_name};
 use crate::error::{Result, SkillsError};
 use crate::fsutil::{
-    ensure_real_dir_chain, private_system_tempdir, private_tempdir_in, reject_symlink,
-    remove_dir_tree_no_follow, resolve_trusted_root, sanitize_mode, verify_existing_real_dir,
-    verify_existing_real_dir_chain,
+    ensure_real_dir_chain, private_system_tempdir, private_tempdir_in,
+    private_tempdir_in_with_prefix, reject_symlink, remove_dir_tree_no_follow,
+    resolve_trusted_root, sanitize_mode, verify_existing_real_dir, verify_existing_real_dir_chain,
 };
 use crate::git::{clone_and_checkout, get_local_git_head, resolve_remote_commit};
 use crate::hash::compute_skill_hash;
@@ -55,7 +55,7 @@ fn replace_dir_atomic(src_dir: &Path, dest_dir: &Path) -> Result<()> {
     verify_existing_real_dir(parent)?;
     reject_symlink(dest_dir)?;
 
-    let swap_tmp = private_tempdir_in(parent)?;
+    let swap_tmp = private_tempdir_in_with_prefix(parent, ".skills-swap-")?;
     let swap_path = swap_tmp.keep();
 
     let stamp = std::time::SystemTime::now()

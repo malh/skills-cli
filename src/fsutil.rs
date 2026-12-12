@@ -177,10 +177,16 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 /// Creates a private (`0o700` on Unix) temporary directory inside `parent`.
 /// Rejects `parent` if it is a symlink or not an existing real directory.
 pub(crate) fn private_tempdir_in(parent: &Path) -> Result<TempDir> {
+    private_tempdir_in_with_prefix(parent, ".skills-tmp-")
+}
+
+/// Creates a private (`0o700` on Unix) temporary directory with `prefix` inside
+/// `parent`. Rejects `parent` if it is a symlink or not an existing real directory.
+pub(crate) fn private_tempdir_in_with_prefix(parent: &Path, prefix: &str) -> Result<TempDir> {
     verify_existing_real_dir(parent)?;
 
     let mut builder = tempfile::Builder::new();
-    builder.prefix(".skills-tmp-");
+    builder.prefix(prefix);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
