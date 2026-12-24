@@ -29,6 +29,8 @@ name = "skills-cli"
 path = "src/main.rs"
 
 [dependencies]
+cap-fs-ext = "3.4.6"
+cap-std = "3.4.6"
 comfy-table = { version = "8", features = ["custom_styling"] }
 console = "0.16"
 dirs = "7"

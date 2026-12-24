@@ -1,7 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
 
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, OpenOptions};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use log::debug;
 use tempfile::TempDir;
@@ -10,10 +14,8 @@ use crate::config::assert_safe_name;
 use crate::discovery::{copy_skill_dir_rejecting_symlinks, discover_skills, rewrite_skill_md_name};
 use crate::error::{Result, SkillsError};
 use crate::fsutil::{
-    assert_no_symlinks_or_special_bits, clear_dir_special_bits, copy_file_no_follow_sanitized,
-    ensure_real_dir_chain, private_system_tempdir, private_tempdir_in,
-    private_tempdir_in_with_prefix, reject_symlink, remove_dir_tree_no_follow,
-    resolve_trusted_root, verify_existing_real_dir, verify_existing_real_dir_chain,
+    StoreDir, assert_no_symlinks_or_special_bits, private_dir_builder, private_system_tempdir,
+    random_u64, remove_dir_at, resolve_trusted_root, verify_existing_real_dir_chain,
 };
 use crate::git::{clone_and_checkout, get_local_git_head, resolve_remote_commit};
 use crate::hash::compute_skill_hash;
@@ -51,105 +53,156 @@ pub(crate) struct RepoDiskCheck {
     pub modified: Vec<String>,
 }
 
-/// Atomically replaces `dest_dir` with the contents of `src_dir` using a sibling
-/// temporary directory inside `dest_dir`'s verified real parent directory
-/// (cross-device EXDEV-safe). Refuses symlinked parents or destinations.
-fn replace_dir_atomic(src_dir: &Path, dest_dir: &Path) -> Result<()> {
-    let parent = dest_dir
-        .parent()
-        .ok_or_else(|| SkillsError::InvalidDestinationPath {
-            path: dest_dir.to_path_buf(),
-        })?;
-    verify_existing_real_dir(parent)?;
-    reject_symlink(dest_dir)?;
+/// Publish through the retained repository directory, including the same-device
+/// swap, rollback, and cleanup. A failed rollback leaves the backup on disk.
+fn replace_dir_atomic(stage: &Dir, repo: &StoreDir, name: &str) -> Result<()> {
+    let dest = repo.path.join(name);
+    let publish_error = |e| SkillsError::io(format!("publishing {}", dest.display()), e);
+    let dest_exists = || match repo.dir.symlink_metadata(name) {
+        Ok(meta) if meta.is_symlink() => Err(SkillsError::UnsafeSymlink { path: dest.clone() }),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(publish_error(e)),
+    };
+    dest_exists()?;
 
-    let swap_tmp = private_tempdir_in_with_prefix(parent, ".skills-swap-")?;
-    let swap_path = swap_tmp.keep();
+    let swap_name = format!(".skills-swap-{:016x}", random_u64(0));
+    repo.dir
+        .create_dir_with(&swap_name, &private_dir_builder())
+        .map_err(publish_error)?;
+    let mut keep_backup = false;
+    let result = (|| {
+        let swap = repo
+            .dir
+            .open_dir_nofollow(&swap_name)
+            .map_err(publish_error)?;
+        if let Err(e) = stage.rename(name, &swap, "new") {
+            if e.kind() != io::ErrorKind::CrossesDevices {
+                return Err(publish_error(e));
+            }
+            let source = stage.open_dir_nofollow(name).map_err(publish_error)?;
+            let target = create_copy_dir(&swap, "new").map_err(publish_error)?;
+            copy_dir_recursive(&source, &target).map_err(publish_error)?;
+        }
 
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let backup_path = parent.join(format!(
-        ".skills-old-{}-{}-{stamp}",
-        dest_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("skill"),
-        std::process::id(),
-    ));
+        let had_dest = dest_exists()?;
+        if had_dest {
+            repo.dir.rename(name, &swap, "old").map_err(publish_error)?;
+        }
+        if let Err(e) = swap.rename("new", &repo.dir, name) {
+            keep_backup = had_dest && swap.rename("old", &repo.dir, name).is_err();
+            return Err(publish_error(e));
+        }
+        Ok(())
+    })();
+    if !keep_backup {
+        let _ = remove_dir_at(&repo.dir, OsStr::new(&swap_name));
+    }
+    result
+}
 
-    let _ = fs::remove_dir(&swap_path);
-    if fs::rename(src_dir, &swap_path).is_err()
-        && let Err(err) = copy_dir_recursive(src_dir, &swap_path)
+fn create_copy_dir(parent: &Dir, name: impl AsRef<Path>) -> io::Result<Dir> {
+    parent.create_dir(&name)?;
+    let dir = parent.open_dir_nofollow(name)?;
+    #[cfg(unix)]
     {
-        let _ = remove_dir_tree_no_follow(&swap_path);
-        return Err(err);
-    }
-
-    // Re-verify parent and destination immediately before backup/swap renames.
-    if let Err(err) = verify_existing_real_dir(parent).and_then(|()| reject_symlink(dest_dir)) {
-        let _ = remove_dir_tree_no_follow(&swap_path);
-        return Err(err);
-    }
-
-    let dest_meta = fs::symlink_metadata(dest_dir).ok();
-    let had_dest = dest_meta.is_some();
-    if had_dest && let Err(err) = fs::rename(dest_dir, &backup_path) {
-        let _ = remove_dir_tree_no_follow(&swap_path);
-        return Err(SkillsError::io(
-            format!("backing up {}", dest_dir.display()),
-            err,
-        ));
-    }
-
-    if let Err(err) = fs::rename(&swap_path, dest_dir) {
-        if had_dest && fs::symlink_metadata(&backup_path).is_ok() {
-            let _ = fs::rename(&backup_path, dest_dir);
-        }
-        let _ = remove_dir_tree_no_follow(&swap_path);
-        return Err(SkillsError::io(
-            format!("moving staged skill into {}", dest_dir.display()),
-            err,
-        ));
-    }
-
-    if let Some(meta) = dest_meta {
-        if meta.file_type().is_dir() {
-            let _ = remove_dir_tree_no_follow(&backup_path);
-        } else {
-            let _ = fs::remove_file(&backup_path);
+        use cap_std::fs::PermissionsExt;
+        let permissions = dir.dir_metadata()?.permissions();
+        if permissions.mode() & 0o7000 != 0 {
+            dir.set_permissions(
+                ".",
+                cap_std::fs::Permissions::from_mode(crate::fsutil::sanitize_mode(
+                    permissions.mode(),
+                )),
+            )?;
         }
     }
+    Ok(dir)
+}
 
+fn copy_dir_recursive(src: &Dir, dest: &Dir) -> io::Result<()> {
+    for entry in src.entries()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_dir_recursive(
+                &src.open_dir_nofollow(&name)?,
+                &create_copy_dir(dest, &name)?,
+            )?;
+        } else if file_type.is_file() {
+            let mut input = src.open_with(
+                &name,
+                OpenOptions::new().read(true).follow(FollowSymlinks::No),
+            )?;
+            let meta = input.metadata()?;
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "staged entry is not a regular file",
+                ));
+            }
+            let mut options = OpenOptions::new();
+            options
+                .write(true)
+                .create_new(true)
+                .follow(FollowSymlinks::No);
+            #[cfg(unix)]
+            {
+                use cap_std::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut output = dest.open_with(&name, &options)?;
+            io::copy(&mut input, &mut output)?;
+            #[cfg(unix)]
+            {
+                use cap_std::fs::{Permissions, PermissionsExt};
+                output.set_permissions(Permissions::from_mode(crate::fsutil::sanitize_mode(
+                    meta.permissions().mode(),
+                )))?;
+            }
+        } else if file_type.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged entry is a symlink",
+            ));
+        }
+    }
     Ok(())
 }
 
-fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
-    reject_symlink(dest)?;
-    fs::create_dir(dest)
-        .map_err(|e| SkillsError::io(format!("creating directory {}", dest.display()), e))?;
-    clear_dir_special_bits(dest)?;
-    for entry in
-        fs::read_dir(src).map_err(|e| SkillsError::io(format!("reading {}", src.display()), e))?
-    {
-        let entry =
-            entry.map_err(|e| SkillsError::io(format!("reading entry in {}", src.display()), e))?;
-        let src_path = entry.path();
-        let dst_path = dest.join(entry.file_name());
-        let meta = fs::symlink_metadata(&src_path)
-            .map_err(|e| SkillsError::io(format!("lstat {}", src_path.display()), e))?;
-        if meta.file_type().is_symlink() {
-            return Err(SkillsError::SymlinkRejected { path: src_path });
+fn prune_repo(repo: &StoreDir, kept: &BTreeSet<String>) -> Result<Vec<String>> {
+    let read_error = |e| SkillsError::io(format!("reading {}", repo.path.display()), e);
+    let mut pruned = Vec::new();
+    for entry in repo.dir.entries().map_err(read_error)? {
+        let file_name = entry.map_err(read_error)?.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let reserved = name.starts_with(".skills-swap-") || name.starts_with(".skills-old-");
+        if !reserved && (name.starts_with(".skills-") || kept.contains(name)) {
+            continue;
         }
-        reject_symlink(&dst_path)?;
-        if meta.file_type().is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else if meta.file_type().is_file() {
-            copy_file_no_follow_sanitized(&src_path, &dst_path)?;
+        let path = repo.path.join(&file_name);
+        let meta = repo
+            .dir
+            .symlink_metadata(&file_name)
+            .map_err(|e| SkillsError::io(format!("inspecting {}", path.display()), e))?;
+        if meta.is_symlink() {
+            return Err(SkillsError::UnsafeSymlink { path });
+        }
+        let removed = if meta.is_dir() {
+            remove_dir_at(&repo.dir, &file_name)
+        } else {
+            repo.dir.remove_file(&file_name)
+        };
+        if !reserved {
+            removed.map_err(|e| SkillsError::io(format!("pruning {}", path.display()), e))?;
+            pruned.push(name.to_string());
         }
     }
-    Ok(())
+    pruned.sort();
+    Ok(pruned)
 }
 
 pub(crate) fn compile_exclude_set(patterns: &[String]) -> Result<GlobSet> {
@@ -298,14 +351,10 @@ pub(crate) fn stage_and_install_repo(options: StageRepoOptions<'_>) -> Result<St
         }
     }
 
-    let trusted_cwd = resolve_trusted_root(options.cwd)?;
-    let existing_store_root =
-        verify_existing_real_dir_chain(&trusted_cwd, Path::new(options.store_dir))?;
-    let staging_tmp = if let Some(verified_store_root) = existing_store_root {
-        private_tempdir_in(&verified_store_root)?
-    } else {
-        private_system_tempdir(".skills-stage-")?
-    };
+    // Keep path-based discovery, hashing, and TempDir cleanup out of the project tree.
+    let staging_tmp = private_system_tempdir(".skills-stage-")?;
+    let staging_dir = Dir::open_ambient_dir(staging_tmp.path(), ambient_authority())
+        .map_err(|e| SkillsError::io("opening the private staging directory", e))?;
 
     struct StagedSkill {
         skill_name: String,
@@ -402,7 +451,11 @@ pub(crate) fn stage_and_install_repo(options: StageRepoOptions<'_>) -> Result<St
     };
 
     let repo_store_rel = Path::new(options.store_dir).join(options.repo_name);
-    let repo_store_dir = ensure_real_dir_chain(&trusted_cwd, &repo_store_rel)?;
+    let repo = StoreDir::open(options.cwd, &repo_store_rel, true)?.ok_or_else(|| {
+        SkillsError::NotADirectory {
+            path: options.cwd.join(&repo_store_rel),
+        }
+    })?;
 
     let mut new_skill_names = BTreeSet::new();
     let mut locked_skills = BTreeMap::new();
@@ -410,55 +463,11 @@ pub(crate) fn stage_and_install_repo(options: StageRepoOptions<'_>) -> Result<St
     for staged in &staged_skills {
         assert_no_symlinks_or_special_bits(&staged.staged_path)?;
         new_skill_names.insert(staged.skill_name.clone());
-        let dest_skill_dir = repo_store_dir.join(&staged.skill_name);
-        replace_dir_atomic(&staged.staged_path, &dest_skill_dir)?;
+        replace_dir_atomic(&staging_dir, &repo, &staged.skill_name)?;
         locked_skills.insert(staged.skill_name.clone(), staged.locked.clone());
     }
 
-    // Re-verify repo_store_dir is still a real directory before pruning.
-    verify_existing_real_dir(&repo_store_dir)?;
-
-    let mut pruned_skills = Vec::new();
-    for entry in fs::read_dir(&repo_store_dir)
-        .map_err(|e| SkillsError::io(format!("reading {}", repo_store_dir.display()), e))?
-    {
-        let entry = entry.map_err(|e| {
-            SkillsError::io(format!("reading entry in {}", repo_store_dir.display()), e)
-        })?;
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        let path = entry.path();
-        let entry_meta = fs::symlink_metadata(&path)
-            .map_err(|e| SkillsError::io(format!("lstat {}", path.display()), e))?;
-        if name.starts_with(".skills-swap-") || name.starts_with(".skills-old-") {
-            debug!("cleaning up leftover temp entry {}", path.display());
-            if entry_meta.file_type().is_symlink() {
-                return Err(SkillsError::UnsafeSymlink { path });
-            } else if entry_meta.file_type().is_dir() {
-                let _ = remove_dir_tree_no_follow(&path);
-            } else {
-                let _ = fs::remove_file(&path);
-            }
-            continue;
-        }
-        if name.starts_with(".skills-") {
-            continue;
-        }
-        if !new_skill_names.contains(name) {
-            debug!("pruning removed skill {}", path.display());
-            if entry_meta.file_type().is_symlink() {
-                return Err(SkillsError::UnsafeSymlink { path });
-            } else if entry_meta.file_type().is_dir() {
-                remove_dir_tree_no_follow(&path)?;
-            } else {
-                xx::file::remove_file(&path)?;
-            }
-            pruned_skills.push(name.to_string());
-        }
-    }
-    pruned_skills.sort();
+    let pruned_skills = prune_repo(&repo, &new_skill_names)?;
 
     let effective_ref = options.repo_config.git_ref.clone().or(parsed.git_ref);
 
@@ -531,11 +540,55 @@ pub(crate) fn check_repo_on_disk(
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn store_mutations_use_the_open_repository_directory() {
+        let project = TempDir::new().unwrap();
+        let relative = Path::new(".agents/store/repo");
+        let repo_path = project.path().join(relative);
+        let repo = StoreDir::open(project.path(), relative, true)
+            .unwrap()
+            .unwrap();
+        let moved = repo_path.with_file_name("retained");
+        fs::rename(&repo_path, &moved).unwrap();
+
+        // Two real directories with distinct contents. Only the opened one is managed.
+        for (dir, contents) in [(&moved, "old"), (&repo_path, "unmanaged")] {
+            for name in ["alpha", "stale", ".skills-old-leftover", "selected"] {
+                fs::create_dir_all(dir.join(name)).unwrap();
+                fs::write(dir.join(name).join("SKILL.md"), contents).unwrap();
+            }
+        }
+
+        let stage = TempDir::new().unwrap();
+        fs::create_dir(stage.path().join("alpha")).unwrap();
+        fs::write(stage.path().join("alpha/SKILL.md"), "new").unwrap();
+        let stage_dir = Dir::open_ambient_dir(stage.path(), ambient_authority()).unwrap();
+        replace_dir_atomic(&stage_dir, &repo, "alpha").unwrap();
+        assert_eq!(
+            prune_repo(&repo, &BTreeSet::from(["alpha".into(), "selected".into()])).unwrap(),
+            ["stale"]
+        );
+        repo.remove_subdir(OsStr::new("selected")).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(moved.join("alpha/SKILL.md")).unwrap(),
+            "new"
+        );
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
+        for name in ["alpha", "stale", ".skills-old-leftover", "selected"] {
+            assert_eq!(
+                fs::read_to_string(repo_path.join(name).join("SKILL.md")).unwrap(),
+                "unmanaged"
+            );
+        }
+    }
 
     #[test]
     fn fallback_copy_dir_strips_special_bits_and_clone_tempdir_is_private() {
@@ -552,7 +605,10 @@ mod tests {
         fs::write(&sgid, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&sgid, fs::Permissions::from_mode(0o2755)).unwrap();
 
-        copy_dir_recursive(&src, &dst).unwrap();
+        let root = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+        let src_dir = root.open_dir_nofollow("src").unwrap();
+        let dst_dir = create_copy_dir(&root, "dst").unwrap();
+        copy_dir_recursive(&src_dir, &dst_dir).unwrap();
 
         let suid_mode = fs::symlink_metadata(dst.join("tool.sh")).unwrap().mode();
         let sgid_mode = fs::symlink_metadata(dst.join("helper.sh")).unwrap().mode();

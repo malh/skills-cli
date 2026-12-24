@@ -6,6 +6,9 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
+use cap_fs_ext::DirExt;
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, DirBuilder};
 use tempfile::TempDir;
 
 use crate::error::{Result, SkillsError};
@@ -291,20 +294,149 @@ pub(crate) fn remove_dir_tree_no_follow(dir: &Path) -> Result<()> {
     }
 }
 
-/// Removes a subdirectory at `<store_dir>/<rel_under_store>` beneath `cwd`,
-/// verifying every ancestor from `cwd` down is a real directory (no symlinks,
-/// no traversal) before deleting without following symlinks.
+/// An open project directory. Paths are kept separately for diagnostics only.
+pub(crate) struct StoreDir {
+    pub dir: Dir,
+    pub path: PathBuf,
+}
+
+impl StoreDir {
+    pub(crate) fn open(cwd: &Path, rel: &Path, create: bool) -> Result<Option<Self>> {
+        let cwd = resolve_trusted_root(cwd)?;
+        let anchor = cwd.ancestors().last().unwrap_or(&cwd);
+        let from_anchor = cwd
+            .strip_prefix(anchor)
+            .map_err(|_| SkillsError::PathOutsideRoot {
+                path: cwd.clone(),
+                root: anchor.to_path_buf(),
+            })?;
+        let mut current = Self {
+            dir: Dir::open_ambient_dir(anchor, ambient_authority())
+                .map_err(|e| SkillsError::io(format!("opening {}", anchor.display()), e))?,
+            path: anchor.to_path_buf(),
+        };
+        for (path, create) in [(from_anchor, false), (rel, create)] {
+            for component in path.components() {
+                match component {
+                    Component::CurDir => {}
+                    Component::Normal(name) => {
+                        let Some(next) = current.child(name, create)? else {
+                            return Ok(None);
+                        };
+                        current = next;
+                    }
+                    _ => {
+                        return Err(SkillsError::PathOutsideRoot {
+                            path: rel.to_path_buf(),
+                            root: cwd.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(Some(current))
+    }
+
+    // Each lookup uses a single component, so no-follow also covers the entire lookup.
+    fn child(&self, name: &std::ffi::OsStr, create: bool) -> Result<Option<Self>> {
+        let path = self.path.join(name);
+        let mut opened = self.dir.open_dir_nofollow(name);
+        if create
+            && opened
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            match self.dir.create_dir_with(name, &private_dir_builder()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(SkillsError::io(format!("creating {}", path.display()), e)),
+            }
+            opened = self.dir.open_dir_nofollow(name);
+        }
+        match opened {
+            Ok(dir) => Ok(Some(Self { dir, path })),
+            Err(e) => {
+                // Classify failures for users; this metadata never authorizes an open.
+                match self.dir.symlink_metadata(name) {
+                    Ok(meta) if meta.is_symlink() => Err(SkillsError::UnsafeSymlink { path }),
+                    Ok(meta) if !meta.is_dir() => Err(SkillsError::NotADirectory { path }),
+                    _ if !create && e.kind() == io::ErrorKind::NotFound => Ok(None),
+                    _ => Err(SkillsError::io(format!("opening {}", path.display()), e)),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn remove_subdir(&self, name: &std::ffi::OsStr) -> Result<()> {
+        let path = self.path.join(name);
+        match self.dir.symlink_metadata(name) {
+            Ok(meta) if meta.is_symlink() => return Err(SkillsError::UnsafeSymlink { path }),
+            Ok(meta) if !meta.is_dir() => return Err(SkillsError::NotADirectory { path }),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(SkillsError::io(format!("inspecting {}", path.display()), e)),
+        }
+        match remove_dir_at(&self.dir, name) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(SkillsError::io(format!("removing {}", path.display()), e)),
+        }
+    }
+}
+
+pub(crate) fn private_dir_builder() -> DirBuilder {
+    let builder = DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use cap_std::fs::DirBuilderExt;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
+    builder
+}
+
+pub(crate) fn remove_dir_at(parent: &Dir, name: &std::ffi::OsStr) -> io::Result<()> {
+    #[cfg(unix)]
+    return parent.remove_dir_all(name);
+    #[cfg(not(unix))]
+    {
+        // Keep the parent open even when closing an emptied child for removal.
+        let child = parent.open_dir_nofollow(name)?;
+        for entry in child.entries()? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_dir() {
+                remove_dir_at(&child, &name)?;
+            } else {
+                child.remove_file_or_symlink(name)?;
+            }
+        }
+        drop(child);
+        parent.remove_dir(name)
+    }
+}
+
 pub(crate) fn remove_store_subdir_contained(
     cwd: &Path,
     store_dir: &str,
     rel_under_store: &Path,
 ) -> Result<()> {
-    let trusted_root = resolve_trusted_root(cwd)?;
     let full_rel = Path::new(store_dir).join(rel_under_store);
-    let Some(verified_dir) = verify_existing_real_dir_chain(&trusted_root, &full_rel)? else {
-        return Ok(());
-    };
-    remove_dir_tree_no_follow(&verified_dir)
+    let name = full_rel
+        .file_name()
+        .ok_or_else(|| SkillsError::InvalidDestinationPath {
+            path: full_rel.clone(),
+        })?;
+    let parent = full_rel
+        .parent()
+        .ok_or_else(|| SkillsError::InvalidDestinationPath {
+            path: full_rel.clone(),
+        })?;
+    if let Some(dir) = StoreDir::open(cwd, parent, false)? {
+        dir.remove_subdir(name)?;
+    }
+    Ok(())
 }
 
 /// Copies a single regular file from `src` to `dest` using open-then-inspect:
@@ -561,7 +693,7 @@ fn create_exclusive_temp_file(parent: &Path) -> Result<(fs::File, PathBuf)> {
     ))
 }
 
-fn random_u64(salt: u64) -> u64 {
+pub(crate) fn random_u64(salt: u64) -> u64 {
     let mut hasher = RandomState::new().build_hasher();
     hasher.write_u64(salt);
     hasher.finish()
