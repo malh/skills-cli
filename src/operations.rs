@@ -8,7 +8,7 @@ use crate::config::{
     derive_repo_name, get_manifest_path, read_lock, read_manifest, write_lock, write_manifest,
 };
 use crate::error::{Result, SkillsError};
-use crate::fsutil::remove_store_subdir_contained;
+use crate::fsutil::{StoreDir, remove_store_subdir_contained};
 use crate::git::{get_local_git_head, resolve_remote_commit};
 use crate::hash::compute_skill_hash;
 use crate::linker::{
@@ -1180,12 +1180,16 @@ pub fn remove_repo(
             }
         }
 
+        let repo_rel = Path::new(&manifest.store_dir).join(repo_name);
+        let repo_dir = StoreDir::open(cwd, &repo_rel, false)?;
         for inst in &removed_installed {
             assert_safe_name(inst, "skill name")?;
-            let skill_rel = Path::new(repo_name).join(inst);
-            remove_store_subdir_contained(cwd, &manifest.store_dir, &skill_rel)?;
+            if let Some(dir) = &repo_dir {
+                dir.remove_subdir(inst.as_ref())?;
+            }
             removed_skills.push(inst.clone());
         }
+        drop(repo_dir);
 
         if remove_entire_repo {
             manifest.repos.remove(repo_name);
