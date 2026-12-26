@@ -36,7 +36,7 @@ globset = "0.4"
 hex = "0.4"
 log = "0.4"
 miette = { version = "7", features = ["fancy"] }
-rat-menu = "3"
+rat-menu = "4"
 ratatui = "0.30"
 ratatui-markdown = { version = "0.3", default-features = false, features = [
   "highlight-lang-bash",

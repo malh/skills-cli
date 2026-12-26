@@ -1810,9 +1810,9 @@ checksum = "824c1fd236570be06cb76464edaf07ff4bfd13e9654891693df7e562c0ec36e2"
 
 [[package]]
 name = "rat-event"
-version = "2.2.1"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c49fd594760bd6b892298c87120131ddd73bb1c63aa192112d90dd19537e23a"
+checksum = "dd4f74ec8df36b068986c6d177b015d1ee5abeda04243a57cd0fb648415ebdb0"
 dependencies = [
  "log",
  "ratatui-core",
@@ -1821,9 +1821,9 @@ dependencies = [
 
 [[package]]
 name = "rat-focus"
-version = "2.4.1"
+version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d117c0be4a88eddc0de95514019475b6ed0f1e43ef79ce2bdf5611fba64e954"
+checksum = "f6150ca7d97dc883f7932d453e9295ed28d7061e3d687cb750c7475bd2d58153"
 dependencies = [
  "fxhash",
  "log",
@@ -1834,9 +1834,9 @@ dependencies = [
 
 [[package]]
 name = "rat-menu"
-version = "3.3.0"
+version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f859359eaf126b31e7a8bac9f7c8c4a3dce97b6fa7ba9a733d0b35043875fe9a"
+checksum = "41346e60103aea55d4a042b2421aeb0fc12f3daa88907cd4404d394d71c52501"
 dependencies = [
  "log",
  "rat-cursor",
@@ -1853,9 +1853,9 @@ dependencies = [
 
 [[package]]
 name = "rat-popup"
-version = "3.2.0"
+version = "3.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a00528653dc7647efb787f33824e70af875df2e378641fde75df5dc9c683d34"
+checksum = "ac1cc49f5f46a9f581edb5740159f74948abbc2e428dad9a360a5281ab880906"
 dependencies = [
  "log",
  "rat-cursor",
